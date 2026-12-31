@@ -423,6 +423,7 @@ func TestZipCmdValidateLevel(t *testing.T) {
 		{"zopfli default", "zopfli", -1, false},
 		{"zopfli one", "zopfli", 1, false},
 		{"zopfli negative", "zopfli", -2, true},
+		{"brotli default", "brotli", -1, false},
 		{"brotli min", "brotli", 0, false},
 		{"brotli max", "brotli", 11, false},
 		{"brotli too high", "brotli", 12, true},
@@ -499,6 +500,24 @@ func TestZipCmdRejectsInvalidLevelBeforeReadingInput(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestZipCmdBrotliDefaultLevel(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	dirname, _, err := zipcmd_helper_inittest(t)
+	if err != nil {
+		return
+	}
+	output := filepath.Join(t.TempDir(), "output.zip")
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{StripRoot: true, Method: "brotli", Level: -1, Parallel: 1, SortBy: "none"}
+	if err := cmd.Execute([]string{dirname}); err != nil {
+		t.Fatal("brotli default level", err)
+	}
+	zipcmd_helper_check(t, output, []string{"name1.txt", "name2.txt", "indir/name1.txt", "indir/name2.txt"})
 }
 
 func zipcmd_helper_inittest(t *testing.T) (dirname string, zipname string, err error) {

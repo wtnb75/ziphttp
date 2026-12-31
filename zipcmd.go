@@ -239,7 +239,7 @@ func validCompressLevel(method string, level int) bool {
 	case "zopfli":
 		return level >= -1 // iterations; -1 means the default (15)
 	case "brotli":
-		return level >= 0 && level <= 11
+		return level == -1 || (level >= 0 && level <= 11)
 	case "zstd":
 		return level == -1 || (level >= 1 && level <= 20)
 	case "store":
