@@ -3,11 +3,11 @@ module github.com/wtnb75/ziphttp
 go 1.26.0
 
 require (
-	github.com/DataDog/zstd v1.5.7
 	github.com/andybalholm/brotli v1.3.0
 	github.com/foobaz/go-zopfli v0.0.0-20260611111302-2b73a4c8c2e9
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/jessevdk/go-flags v1.6.1
+	github.com/klauspost/compress v1.20.2
 	github.com/schollz/progressbar/v3 v3.19.1
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.73.0
 	go.opentelemetry.io/otel v1.48.0

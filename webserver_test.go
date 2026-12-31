@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"errors"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"net"
@@ -619,6 +620,146 @@ func TestZstdFallbackToNormal(t *testing.T) {
 	}
 	if got.Result().ContentLength != 4096 {
 		t.Error("content-length", got.Result().ContentLength)
+	}
+}
+
+func makeRawEntryZip(t *testing.T, name string, method uint16, content []byte) []byte {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	zw := zip.NewWriter(buf)
+	fh := &zip.FileHeader{
+		Name:               name,
+		Method:             method,
+		CRC32:              crc32.ChecksumIEEE(content),
+		CompressedSize64:   uint64(len(content)),
+		UncompressedSize64: uint64(len(content)),
+	}
+	fw, err := zw.CreateRaw(fh)
+	if err != nil {
+		t.Fatal("create raw", err)
+	}
+	if _, err := fw.Write(content); err != nil {
+		t.Fatal("write raw", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	return buf.Bytes()
+}
+
+func TestServeHTTPUnsupportedMethodReturns500(t *testing.T) {
+	t.Parallel()
+	archive := makeRawEntryZip(t, "unsupported.lzma", Lzma, []byte("not decodable"))
+	hdl := ZipHandler{
+		indexname: "index.html",
+		methodmap: make(map[string]map[uint16]int),
+	}
+	if err := hdl.initialize_memory([][]byte{archive}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/unsupported.lzma", bytes.NewBuffer(nil))
+	req.Header.Set("Accept-Encoding", "gzip")
+	got := httptest.NewRecorder()
+	hdl.ServeHTTP(got, req)
+	if got.Code != http.StatusInternalServerError {
+		t.Error("status", got.Code)
+	}
+	if v := got.Result().Header.Get("Content-Length"); v != "" {
+		t.Error("unexpected content-length", v)
+	}
+	if v := got.Result().Header.Get("Content-Encoding"); v != "" {
+		t.Error("unexpected content-encoding", v)
+	}
+}
+
+func TestServeHTTPRawReadFailureReturns500(t *testing.T) {
+	t.Parallel()
+	archive := makeRawEntryZip(t, "broken.zst", Zstd, []byte("raw zstd data"))
+	// Break the local file header signature so OpenRaw fails while the
+	// central directory (used for the methodmap) stays intact.
+	archive[0] = 'X'
+	hdl := ZipHandler{
+		indexname: "index.html",
+		methodmap: make(map[string]map[uint16]int),
+	}
+	if err := hdl.initialize_memory([][]byte{archive}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/broken.zst", bytes.NewBuffer(nil))
+	req.Header.Set("Accept-Encoding", "zstd")
+	got := httptest.NewRecorder()
+	hdl.ServeHTTP(got, req)
+	if got.Code != http.StatusInternalServerError {
+		t.Error("status", got.Code)
+	}
+	if v := got.Result().Header.Get("Content-Length"); v != "" {
+		t.Error("unexpected content-length", v)
+	}
+	if v := got.Result().Header.Get("Content-Encoding"); v != "" {
+		t.Error("unexpected content-encoding", v)
+	}
+}
+
+func makeZstdEntryZip(t *testing.T, name string, content []byte) []byte {
+	t.Helper()
+	tw := &testZipWriter{}
+	MakeZstdWriter(tw, -1)
+	if tw.comp == nil {
+		t.Fatal("compressor not registered")
+	}
+	buf := &bytes.Buffer{}
+	zw := zip.NewWriter(buf)
+	zw.RegisterCompressor(Zstd, tw.comp)
+	fw, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: Zstd})
+	if err != nil {
+		t.Fatal("create header", err)
+	}
+	if _, err := fw.Write(content); err != nil {
+		t.Fatal("write header", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close writer", err)
+	}
+	return buf.Bytes()
+}
+
+func TestServeHTTPZstdEntry(t *testing.T) {
+	t.Parallel()
+	content := bytes.Repeat([]byte("hello zstd entry\n"), 64)
+	archive := makeZstdEntryZip(t, "hello.txt", content)
+	tests := []struct {
+		name     string
+		accept   string
+		encoding string
+		body     []byte
+	}{
+		{name: "raw for accepting client", accept: "zstd", encoding: "zstd"},
+		{name: "decompressed for other client", accept: "gzip", encoding: "", body: content},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hdl := ZipHandler{
+				indexname: "index.html",
+				methodmap: make(map[string]map[uint16]int),
+			}
+			if err := hdl.initialize_memory([][]byte{archive}); err != nil {
+				t.Fatal("initialize", err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/hello.txt", bytes.NewBuffer(nil))
+			req.Header.Set("Accept-Encoding", tc.accept)
+			got := httptest.NewRecorder()
+			hdl.ServeHTTP(got, req)
+			if got.Code != http.StatusOK {
+				t.Error("status", got.Code)
+			}
+			if v := got.Result().Header.Get("Content-Encoding"); v != tc.encoding {
+				t.Error("content-encoding", v)
+			}
+			if tc.body != nil && !bytes.Equal(got.Body.Bytes(), tc.body) {
+				t.Error("body mismatch")
+			}
+		})
 	}
 }
 

@@ -14,7 +14,7 @@ ziphttp is a lightweight and easy-to-use HTTP server that allows you to serve st
 - **Small footprint**: size of container image is only <15MB. serving files are also compressed as you can see.
 - **Make single executable**: ziphttp can create self-extract zip with ziphttp itself. generated binary runs webserver using its own contents.
 - **Client-side Cache friendly**: ziphttp serves static files, send response with `ETag` header based on checksum value in zip file. ziphttp supports conditional GET with `If-None-Match` header.
-- **Zopfli/Brotli support**: ziphttp supports normal deflate, zopfli and brotli compression.
+- **Zopfli/Brotli/Zstd support**: ziphttp supports normal deflate, zopfli, brotli and zstd compression in every build, including the `CGO_ENABLED=0` release binaries and container images.
 
 ## Installation
 
@@ -159,3 +159,11 @@ services:
     - `ziphttp zip -f site-br.zip site.zip --method=brotli --skip-store`
 - boot -> http://localhost:3000
     - `ziphttp webserver -f site.zip --add site-br.zip`
+
+## zstd compression
+
+- make a zstd archive from site.zip
+    - `ziphttp zip -f site-zstd.zip site.zip --method=zstd --skip-store`
+- `--compress-level` for `zstd` accepts `-1` (library default) or `1` to `20`. The pure Go zstd implementation maps these values to its four levels (1-2 fastest, 3-5 default, 6-9 better, 10-20 best), so levels in the same range produce the same result.
+- zstd works without cgo. `webserver` sends a zstd entry as-is to clients that accept `zstd` (`Content-Encoding: zstd`), and decompresses it for other clients.
+- an entry whose compression method is not supported (such as lzma) is answered with 500 instead of an empty 200.

@@ -202,9 +202,6 @@ func (cmd *ZipCmd) validate(args []string) (err error) {
 		cmd.method = Brotli
 		slog.Warn("incompatible compressor", "method", cmd.Method)
 	case "zstd":
-		if !zstdAvailable() {
-			return fmt.Errorf("compression method %q is not available in this build (requires cgo)", cmd.Method)
-		}
 		cmd.method = Zstd
 	case "store":
 		cmd.method = zip.Store
