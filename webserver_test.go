@@ -1320,8 +1320,10 @@ func waitListenerClosed(t *testing.T, addr string) {
 	}
 }
 
-// startBlockedResponse requests path with a tiny receive buffer and reads only
-// the response headers, so a large body stays in flight.
+// startBlockedResponse requests path and reads only the response headers, so a
+// large body stays in flight. The body is much larger than the socket buffers,
+// so shrinking the receive buffer is unnecessary and would make draining the
+// response slow on some systems.
 func startBlockedResponse(t *testing.T, addr, path string) (*http.Response, net.Conn) {
 	t.Helper()
 	conn, err := net.Dial("tcp", addr)
@@ -1329,11 +1331,6 @@ func startBlockedResponse(t *testing.T, addr, path string) (*http.Response, net.
 		t.Fatal("dial server", err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	if tc, ok := conn.(*net.TCPConn); ok {
-		if err := tc.SetReadBuffer(4096); err != nil {
-			t.Fatal("set read buffer", err)
-		}
-	}
 	req := "GET " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nConnection: close\r\n\r\n"
 	if _, err := conn.Write([]byte(req)); err != nil {
 		t.Fatal("write request", err)
