@@ -189,7 +189,7 @@ func ArchiveOffset_Old(archivefile string) (int64, error) {
 
 // archiveName normalizes a name used as an archive entry name and warns when
 // the name changes. The result is a slash-separated relative path without "."
-// or ".." elements.
+// or ".." elements, or "" when the name resolves to the archive root.
 func archiveName(name string) string {
 	normalized, changed := normalizeArchiveName(name)
 	if changed {
@@ -200,14 +200,12 @@ func archiveName(name string) string {
 
 // normalizeArchiveName converts name into a slash-separated relative archive
 // entry name: the OS path separator becomes "/", the leading "/" is removed and
-// ".." elements are resolved. A name made only of "." and "/" elements is
-// returned unchanged. The second result reports whether the name changed.
+// ".." elements are resolved. The result is empty when the name resolves to the
+// archive root, for example ".." or "a/..". The second result reports whether
+// the name changed.
 func normalizeArchiveName(name string) (string, bool) {
 	slashed := strings.ReplaceAll(name, `\`, "/")
 	cleaned := strings.TrimPrefix(path.Clean("/"+slashed), "/")
-	if cleaned == "" || cleaned == "." {
-		return name, false
-	}
 	return cleaned, cleaned != name
 }
 

@@ -400,6 +400,10 @@ func TestZipSortExecuteNormalizesEntryNames(t *testing.T) {
 		{name: `win\dir\file.txt`, content: "win", mod: time.Unix(100, 0)},
 		{name: "dir/../flat.txt", content: "flat", mod: time.Unix(100, 0)},
 		{name: "ok/file.txt", content: "ok", mod: time.Unix(100, 0)},
+		{name: "..", content: "root-relative", mod: time.Unix(100, 0)},
+		{name: "dir/..", content: "dir-root", mod: time.Unix(100, 0)},
+		{name: ".", content: "dot", mod: time.Unix(100, 0)},
+		{name: "/..", content: "abs-root", mod: time.Unix(100, 0)},
 	})
 
 	outzip := filepath.Join(t.TempDir(), "out.zip")

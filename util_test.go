@@ -531,9 +531,15 @@ func TestNormalizeArchiveName(t *testing.T) {
 		{name: "parent climbs out", in: "dir/../../a.txt", want: "a.txt", changed: true},
 		{name: "double slash collapsed", in: "dir//a.txt", want: "dir/a.txt", changed: true},
 		{name: "windows absolute path", in: `C:\dir\a.txt`, want: "C:/dir/a.txt", changed: true},
-		{name: "only parent keeps original", in: "..", want: "..", changed: false},
-		{name: "only dot keeps original", in: ".", want: ".", changed: false},
-		{name: "empty keeps original", in: "", want: "", changed: false},
+		{name: "only parent becomes empty", in: "..", want: "", changed: true},
+		{name: "parent resolves to root", in: "a/..", want: "", changed: true},
+		{name: "absolute parent becomes empty", in: "/..", want: "", changed: true},
+		{name: "only dot becomes empty", in: ".", want: "", changed: true},
+		{name: "root becomes empty", in: "/", want: "", changed: true},
+		{name: "double slash becomes empty", in: "//", want: "", changed: true},
+		{name: "dot slash becomes empty", in: "./", want: "", changed: true},
+		{name: "backslash becomes empty", in: `\`, want: "", changed: true},
+		{name: "empty stays empty", in: "", want: "", changed: false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -567,6 +573,18 @@ func TestArchiveNameWarnsOnChange(t *testing.T) {
 	}
 	if !strings.Contains(out, "../dir/a.txt") || !strings.Contains(out, "dir/a.txt") {
 		t.Errorf("expected both names in the warning log, got %q", out)
+	}
+
+	buf.Reset()
+	if got := archiveName(".."); got != "" {
+		t.Errorf("changed name = %q, want %q", got, "")
+	}
+	out = buf.String()
+	if !strings.Contains(out, "level=WARN") {
+		t.Errorf("expected a warning log, got %q", out)
+	}
+	if !strings.Contains(out, "from=..") {
+		t.Errorf("expected the original name in the warning log, got %q", out)
 	}
 }
 
