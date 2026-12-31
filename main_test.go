@@ -107,7 +107,10 @@ func TestWebServerHelp(t *testing.T) {
 }
 
 func TestNoCommand(t *testing.T) {
-	_, stderr := runcmd_test(t, []string{"ziphttp"}, 0)
+	stdout, stderr := runcmd_test(t, []string{"ziphttp"}, 1)
+	if stdout != "" {
+		t.Error("unexpected stdout", stdout)
+	}
 	if !strings.Contains(stderr, "Please specify") {
 		t.Error("no subcommand")
 	}
@@ -119,6 +122,38 @@ func TestNoCommand(t *testing.T) {
 	}
 	if !strings.Contains(stderr, " install-skill") {
 		t.Error("install-skill")
+	}
+}
+
+func TestUnknownArgument(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"unknown option", []string{"ziphttp", "--no-such-option"}, "unknown flag"},
+		{"unknown command", []string{"ziphttp", "no-such-command"}, "Unknown command"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stdout, stderr := runcmd_test(t, tt.args, 1)
+			if stdout != "" {
+				t.Error("unexpected stdout", stdout)
+			}
+			if !strings.Contains(stderr, tt.want) {
+				t.Error("missing error", tt.want, stderr)
+			}
+		})
+	}
+}
+
+func TestRuntimeErrorNoHelp(t *testing.T) {
+	stdout, stderr := runcmd_test(t, []string{"ziphttp", "--archive", "not-found.zip", "zip2gzip", "--tar", "-"}, 1)
+	if stdout != "" {
+		t.Error("unexpected stdout", stdout)
+	}
+	if stderr == "" {
+		t.Error("no error on stderr")
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 
@@ -68,11 +69,14 @@ func realMain() int {
 		}
 	}
 	if _, err := parser.Parse(); err != nil {
-		if _, ok := err.(*flags.Error); ok {
-			return 0
+		var ferr *flags.Error
+		if errors.As(err, &ferr) {
+			if ferr.Type == flags.ErrHelp {
+				return 0
+			}
+			return 1
 		}
 		slog.Error("error exit", "error", err)
-		parser.WriteHelp(os.Stdout)
 		return 1
 	}
 	return 0
