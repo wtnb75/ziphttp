@@ -1179,13 +1179,18 @@ func TestWebServerSecondStopSignalExitsImmediately(t *testing.T) {
 }
 
 func TestWebServerSIGHUPReloadFailureKeepsServing(t *testing.T) {
-	setWebServerArchive(t, prepare_testzip(t))
+	archive := prepare_testzip(t)
+	setWebServerArchive(t, archive)
 	sigs := injectSignals(t)
 	cmd := &WebServer{WriteTimeout: 5 * time.Second}
 	addr, done := startWebServer(t, cmd)
 
-	// Point the archive at a missing file so Reload fails.
-	globalOption.Archive = flags.Filename("/not/found/archive-for-sighup.zip")
+	// Remove the archive file now that it is open, so Reload fails while the
+	// already-open zip keeps serving. The path is set before Execute starts,
+	// so no shared option is written while the server is running.
+	if err := os.Remove(archive); err != nil {
+		t.Fatal("remove archive", err)
+	}
 	sigs <- syscall.SIGHUP
 
 	// Give the signal loop time to handle SIGHUP and (wrongly) exit, then
