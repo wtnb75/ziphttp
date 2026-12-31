@@ -265,6 +265,7 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 					} else {
 						archivepath = path
 					}
+					archivepath = archiveName(archivepath)
 					slog.Debug("archivepath", "root", dirname, "path", path, "apath", archivepath)
 					cf, err := NewChooseFileFromDir(dirname, relpath)
 					if err != nil {
@@ -302,7 +303,7 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 						continue
 					}
 					lock.Lock()
-					nameadd(cmd.nametable, fi.Name, NewChooseFileFromZip(dirname, zipfile, fi))
+					nameadd(cmd.nametable, archiveName(fi.Name), NewChooseFileFromZip(dirname, zipfile, fi))
 					file_num++
 					lock.Unlock()
 				}
@@ -318,7 +319,7 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 				continue
 			}
 			lock.Lock()
-			nameadd(cmd.nametable, filename, cf)
+			nameadd(cmd.nametable, archiveName(filename), cf)
 			file_num++
 			lock.Unlock()
 		}

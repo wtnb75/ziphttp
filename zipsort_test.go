@@ -384,6 +384,38 @@ func TestZipSortExecuteStripPrefix(t *testing.T) {
 	}
 }
 
+func TestZipSortExecuteNormalizesEntryNames(t *testing.T) {
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	defer func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	}()
+	globalOption.Self = false
+
+	inzip := filepath.Join(t.TempDir(), "in.zip")
+	writeSortTestZip(t, inzip, []zipSortTestEntry{
+		{name: "../parent.txt", content: "parent", mod: time.Unix(100, 0)},
+		{name: "/root.txt", content: "root", mod: time.Unix(100, 0)},
+		{name: `win\dir\file.txt`, content: "win", mod: time.Unix(100, 0)},
+		{name: "dir/../flat.txt", content: "flat", mod: time.Unix(100, 0)},
+		{name: "ok/file.txt", content: "ok", mod: time.Unix(100, 0)},
+	})
+
+	outzip := filepath.Join(t.TempDir(), "out.zip")
+	globalOption.Archive = flags.Filename(outzip)
+	cmd := ZipSort{SortBy: "name"}
+	if err := cmd.Execute([]string{inzip}); err != nil {
+		t.Fatal("execute", err)
+	}
+	got := readZipNamesInOrder(t, outzip)
+	checkArchiveNames(t, got)
+	want := []string{"flat.txt", "ok/file.txt", "parent.txt", "root.txt", "win/dir/file.txt"}
+	if !equalNameSets(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
 func TestZipSortExecuteMergeAcrossZips(t *testing.T) {
 	oldArchive := globalOption.Archive
 	oldSelf := globalOption.Self

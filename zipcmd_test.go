@@ -1671,3 +1671,134 @@ func TestZipCmdChooseLastUnreadableCandidate(t *testing.T) {
 		t.Error("existing output changed", string(got))
 	}
 }
+
+// checkArchiveNames verifies that every name is a slash-separated relative
+// path without "." or ".." elements.
+func checkArchiveNames(t *testing.T, names []string) {
+	t.Helper()
+	for _, name := range names {
+		if name == "" {
+			t.Error("empty entry name")
+			continue
+		}
+		if strings.HasPrefix(name, "/") {
+			t.Errorf("entry name must be relative: %q", name)
+		}
+		if strings.Contains(name, `\`) {
+			t.Errorf("entry name must use slash: %q", name)
+		}
+		for _, elem := range strings.Split(name, "/") {
+			if elem == ".." || elem == "." {
+				t.Errorf("entry name must not contain %q: %q", elem, name)
+			}
+		}
+	}
+}
+
+func equalNameSets(got []string, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	seen := make(map[string]int, len(want))
+	for _, name := range want {
+		seen[name]++
+	}
+	for _, name := range got {
+		if seen[name] == 0 {
+			return false
+		}
+		seen[name]--
+	}
+	return true
+}
+
+func TestZipCmdNormalizesInputZipEntryNames(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	inzip := filepath.Join(t.TempDir(), "in.zip")
+	writeSortTestZip(t, inzip, []zipSortTestEntry{
+		{name: "../parent.txt", content: "parent", mod: time.Unix(100, 0)},
+		{name: "/root.txt", content: "root", mod: time.Unix(100, 0)},
+		{name: `win\dir\file.txt`, content: "win", mod: time.Unix(100, 0)},
+		{name: "dir/../flat.txt", content: "flat", mod: time.Unix(100, 0)},
+		{name: "ok/file.txt", content: "ok", mod: time.Unix(100, 0)},
+	})
+	output := filepath.Join(t.TempDir(), "out.zip")
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{inzip}); err != nil {
+		t.Fatal("execute", err)
+	}
+	got := readZipNamesInOrder(t, output)
+	checkArchiveNames(t, got)
+	want := []string{"parent.txt", "root.txt", "win/dir/file.txt", "flat.txt", "ok/file.txt"}
+	if !equalNameSets(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+func TestZipCmdNormalizesAbsoluteInputDirNames(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	dir := filepath.Join(t.TempDir(), "site", "assets")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal("mkdir", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal("write", err)
+	}
+	if !filepath.IsAbs(dir) {
+		t.Fatal("expected an absolute path", dir)
+	}
+	output := filepath.Join(t.TempDir(), "out.zip")
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{dir}); err != nil {
+		t.Fatal("execute", err)
+	}
+	got := readZipNamesInOrder(t, output)
+	checkArchiveNames(t, got)
+	if len(got) != 1 || !strings.HasSuffix(got[0], "site/assets/a.txt") {
+		t.Errorf("got %v, want one entry ending in site/assets/a.txt", got)
+	}
+}
+
+func TestZipCmdNormalizesParentRelativeInputDirNames(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal("getwd", err)
+	}
+	dir := filepath.Join(t.TempDir(), "site", "assets")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal("mkdir", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal("write", err)
+	}
+	rel, err := filepath.Rel(cwd, dir)
+	if err != nil {
+		t.Skip("cannot make the temporary directory relative to the working directory", err)
+	}
+	if !strings.HasPrefix(rel, "..") {
+		t.Skip("temporary directory is below the working directory", rel)
+	}
+	output := filepath.Join(t.TempDir(), "out.zip")
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{rel}); err != nil {
+		t.Fatal("execute", err)
+	}
+	got := readZipNamesInOrder(t, output)
+	checkArchiveNames(t, got)
+	if len(got) != 1 || !strings.HasSuffix(got[0], "site/assets/a.txt") {
+		t.Errorf("got %v, want one entry ending in site/assets/a.txt", got)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -312,6 +313,39 @@ func TestFixLink(t *testing.T) {
 			t.Error("unexpected", got)
 		}
 	})
+	t.Run("deeper target keeps slash", func(t *testing.T) {
+		got := fix_link("http://example.com/a/b/c/index.html", "http://example.com/a/x/y.html")
+		if got != "../../x/y.html" {
+			t.Errorf("got %q, want %q", got, "../../x/y.html")
+		}
+	})
+	t.Run("trailing slash kept", func(t *testing.T) {
+		got := fix_link("http://example.com/a/b/c/index.html", "http://example.com/a/b/d/")
+		if got != "../d/" {
+			t.Errorf("got %q, want %q", got, "../d/")
+		}
+	})
+	t.Run("root link keeps slash", func(t *testing.T) {
+		got := fix_link("http://example.com/a/b/index.html", "http://example.com/")
+		if got != "../../" {
+			t.Errorf("got %q, want %q", got, "../../")
+		}
+	})
+	t.Run("no slash separator in result", func(t *testing.T) {
+		got := fix_link("http://example.com/a/b/c/index.html", "http://example.com/x/y/z.html")
+		if strings.Contains(got, `\`) {
+			t.Errorf("result must not contain a backslash: %q", got)
+		}
+		if got != "../../../x/y/z.html" {
+			t.Errorf("got %q, want %q", got, "../../../x/y/z.html")
+		}
+	})
+	t.Run("empty base path unchanged", func(t *testing.T) {
+		in := "http://example.com/a.html"
+		if got := fix_link("http://example.com", in); got != in {
+			t.Errorf("got %q, want %q", got, in)
+		}
+	})
 	t.Run("invalid base unchanged", func(t *testing.T) {
 		in := "/a.html"
 		if got := fix_link("://invalid", in); got != in {
@@ -477,4 +511,99 @@ func (f *failWriter) Write(p []byte) (int, error) {
 	}
 	f.written += len(p)
 	return len(p), nil
+}
+
+func TestNormalizeArchiveName(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		in      string
+		want    string
+		changed bool
+	}{
+		{name: "unchanged plain", in: "a.txt", want: "a.txt", changed: false},
+		{name: "unchanged nested", in: "dir/sub/a.txt", want: "dir/sub/a.txt", changed: false},
+		{name: "backslash to slash", in: `dir\sub\a.txt`, want: "dir/sub/a.txt", changed: true},
+		{name: "leading slash removed", in: "/dir/a.txt", want: "dir/a.txt", changed: true},
+		{name: "leading dot removed", in: "./dir/a.txt", want: "dir/a.txt", changed: true},
+		{name: "leading parent removed", in: "../dir/a.txt", want: "dir/a.txt", changed: true},
+		{name: "parent in the middle resolved", in: "dir/../a.txt", want: "a.txt", changed: true},
+		{name: "parent climbs out", in: "dir/../../a.txt", want: "a.txt", changed: true},
+		{name: "double slash collapsed", in: "dir//a.txt", want: "dir/a.txt", changed: true},
+		{name: "windows absolute path", in: `C:\dir\a.txt`, want: "C:/dir/a.txt", changed: true},
+		{name: "only parent keeps original", in: "..", want: "..", changed: false},
+		{name: "only dot keeps original", in: ".", want: ".", changed: false},
+		{name: "empty keeps original", in: "", want: "", changed: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, changed := normalizeArchiveName(tc.in)
+			if got != tc.want || changed != tc.changed {
+				t.Errorf("normalizeArchiveName(%q) = (%q, %v), want (%q, %v)", tc.in, got, changed, tc.want, tc.changed)
+			}
+		})
+	}
+}
+
+func TestArchiveNameWarnsOnChange(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(old)
+
+	if got := archiveName("dir/a.txt"); got != "dir/a.txt" {
+		t.Errorf("unchanged name changed: %q", got)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("unexpected log for unchanged name: %q", buf.String())
+	}
+	if got := archiveName("../dir/a.txt"); got != "dir/a.txt" {
+		t.Errorf("changed name = %q, want %q", got, "dir/a.txt")
+	}
+	out := buf.String()
+	if !strings.Contains(out, "level=WARN") {
+		t.Errorf("expected a warning log, got %q", out)
+	}
+	if !strings.Contains(out, "../dir/a.txt") || !strings.Contains(out, "dir/a.txt") {
+		t.Errorf("expected both names in the warning log, got %q", out)
+	}
+}
+
+func TestRelURLPath(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		dir     string
+		target  string
+		want    string
+		wantErr bool
+	}{
+		{name: "same dir", dir: "/a/b/", target: "/a/b/c.html", want: "c.html"},
+		{name: "parent dir", dir: "/a/b/", target: "/a/c.html", want: "../c.html"},
+		{name: "root", dir: "/a/b/", target: "/c/d.html", want: "../../c/d.html"},
+		{name: "deeper", dir: "/a/", target: "/a/b/c/d.html", want: "b/c/d.html"},
+		{name: "same path", dir: "/a/b/", target: "/a/b/", want: "."},
+		{name: "root target", dir: "/a/b/", target: "/", want: "../.."},
+		{name: "absolute against relative", dir: "a/b/", target: "/a/c.html", wantErr: true},
+		{name: "relative against absolute", dir: "/a/b/", target: "a/c.html", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := relURLPath(tc.dir, tc.target)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("relURLPath(%q, %q) = %q, want error", tc.dir, tc.target, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("relURLPath(%q, %q) error: %v", tc.dir, tc.target, err)
+			}
+			if got != tc.want {
+				t.Errorf("relURLPath(%q, %q) = %q, want %q", tc.dir, tc.target, got, tc.want)
+			}
+		})
+	}
 }
