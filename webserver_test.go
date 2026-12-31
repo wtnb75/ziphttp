@@ -245,6 +245,28 @@ func TestConditional(t *testing.T) {
 			"If-Modified-Since": []string{"invalid-date"},
 		},
 	}
+	etag_quoted := `W/"12345678"`
+	etag_quoted_other := `W/"00000000"`
+	r_etag_multi := &http.Request{
+		Header: http.Header{
+			"If-None-Match": []string{etag_quoted_other + ", " + etag_quoted},
+		},
+	}
+	r_etag_multi_lines := &http.Request{
+		Header: http.Header{
+			"If-None-Match": []string{etag_quoted_other, etag_quoted},
+		},
+	}
+	r_etag_star := &http.Request{
+		Header: http.Header{
+			"If-None-Match": []string{"*"},
+		},
+	}
+	r_etag_weak := &http.Request{
+		Header: http.Header{
+			"If-None-Match": []string{`"12345678"`},
+		},
+	}
 
 	fi_old := &zip.File{
 		FileHeader: zip.FileHeader{
@@ -317,6 +339,22 @@ func TestConditional(t *testing.T) {
 		{r_modified_invalid, etag_false, fi_new, false},
 		{r_modified_invalid, etag_true, fi_eq, false},
 		{r_modified_invalid, etag_false, fi_eq, false},
+		// multiple values in one header
+		{r_etag_multi, etag_quoted, fi_old, true},
+		{r_etag_multi, etag_quoted_other, fi_old, true},
+		{r_etag_multi, `W/"99999999"`, fi_old, false},
+		{r_etag_multi, etag_true, fi_old, false},
+		// multiple header lines
+		{r_etag_multi_lines, etag_quoted, fi_eq, true},
+		{r_etag_multi_lines, etag_quoted_other, fi_eq, true},
+		{r_etag_multi_lines, `W/"99999999"`, fi_eq, false},
+		// star matches any representation
+		{r_etag_star, etag_quoted, fi_old, true},
+		{r_etag_star, etag_quoted_other, fi_new, true},
+		{r_etag_star, "", fi_old, true},
+		// weak comparison ignores the W/ prefix
+		{r_etag_weak, etag_quoted, fi_old, true},
+		{r_etag_weak, etag_quoted_other, fi_old, false},
 	}
 	for idx, t0 := range tdata {
 		if conditional(t0.req, t0.etag, t0.fl) != t0.expected {
@@ -353,6 +391,74 @@ func TestAcceptEncoding(t *testing.T) {
 	}
 	if got&EncodingAny == 0 {
 		t.Error("any not detected", got)
+	}
+}
+
+func TestAcceptEncodingQZero(t *testing.T) {
+	t.Parallel()
+	h := ZipHandler{}
+	tdata := []struct {
+		name     string
+		header   string
+		expected Encoding
+	}{
+		{"gzip q=0", "gzip;q=0", 0},
+		{"gzip q=0.0 with br", "gzip;q=0.0, br;q=0.5", EncodingBrotli},
+		{"gzip q=0.000", "gzip; q=0.000, deflate", EncodingDeflate},
+		{"q=0 with other params", "gzip;foo=bar;q=0, deflate;q=0", 0},
+		{"star q=0", "*;q=0", 0},
+		{"star q=0 with gzip", "*;q=0, gzip", EncodingGzip},
+		{"q nonzero", "gzip;q=0.001, br;q=1", EncodingGzip | EncodingBrotli},
+		{"uppercase Q", "gzip;Q=0, br", EncodingBrotli},
+		{"invalid q kept", "gzip;q=abc, br", EncodingGzip | EncodingBrotli},
+	}
+	for _, tt := range tdata {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/", bytes.NewBuffer([]byte{}))
+			req.Header.Set("Accept-Encoding", tt.header)
+			if got := h.accept_encoding(req); got != tt.expected {
+				t.Error("encoding mismatch", tt.header, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestQZeroEncodingNotSent(t *testing.T) {
+	t.Parallel()
+	hdl := ZipHandler{
+		indexname: "index.html",
+		methodmap: make(map[string]map[uint16]int),
+	}
+	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	tdata := []struct {
+		name         string
+		header       string
+		expectedEnc  string
+		expectedSize int64
+	}{
+		{"gzip q=0 not used", "gzip;q=0", "", 4096},
+		{"deflate q=0 not used", "deflate;q=0", "", 4096},
+		{"gzip q=0 falls back to deflate", "gzip;q=0, deflate", "deflate", 0},
+		{"deflate q=0 falls back to gzip", "deflate;q=0, gzip", "gzip", 0},
+	}
+	for _, tt := range tdata {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/4kb.txt", bytes.NewBuffer([]byte{}))
+			req.Header.Set("Accept-Encoding", tt.header)
+			got := httptest.NewRecorder()
+			hdl.ServeHTTP(got, req)
+			if got.Code != http.StatusOK {
+				t.Fatal("status", got.Code)
+			}
+			if enc := got.Result().Header.Get("Content-Encoding"); enc != tt.expectedEnc {
+				t.Error("content-encoding", enc, tt.expectedEnc)
+			}
+			if tt.expectedEnc == "" && got.Result().ContentLength != tt.expectedSize {
+				t.Error("content-length", got.Result().ContentLength, tt.expectedSize)
+			}
+		})
 	}
 }
 
@@ -498,7 +604,7 @@ func TestNotModifiedByETag(t *testing.T) {
 		t.Error("missing file by index", idx)
 		return
 	}
-	etag := "W/" + strconv.FormatUint(uint64(fi.CRC32), 16)
+	etag := `W/"` + strconv.FormatUint(uint64(fi.CRC32), 16) + `"`
 	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/512b.txt", bytes.NewBuffer([]byte{}))
 	req.Header.Set("If-None-Match", etag)
 	got := httptest.NewRecorder()
@@ -508,6 +614,135 @@ func TestNotModifiedByETag(t *testing.T) {
 	}
 	if body := strings.TrimSpace(got.Body.String()); body != "" {
 		t.Error("unexpected body", body)
+	}
+	if vary := got.Result().Header.Values("Vary"); !hasToken(vary, "Accept-Encoding") {
+		t.Error("missing vary", vary)
+	}
+}
+
+func hasToken(values []string, token string) bool {
+	for _, v := range values {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestNotModifiedByETagVariants(t *testing.T) {
+	t.Parallel()
+	hdl := ZipHandler{
+		indexname: "index.html",
+		methodmap: make(map[string]map[uint16]int),
+	}
+	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	idx, ok := hdl.methodmap["512b.txt"][zip.Store]
+	if !ok {
+		t.Fatal("missing entry", "512b.txt")
+	}
+	fi := hdl.getidx(idx)
+	if fi == nil {
+		t.Fatal("missing file by index", idx)
+	}
+	etag := `W/"` + strconv.FormatUint(uint64(fi.CRC32), 16) + `"`
+	tdata := []struct {
+		name   string
+		header []string
+		status int
+	}{
+		{"single", []string{etag}, http.StatusNotModified},
+		{"multiple values, one matches", []string{`W/"0", ` + etag + `, W/"1"`}, http.StatusNotModified},
+		{"multiple header lines", []string{`W/"0"`, etag}, http.StatusNotModified},
+		{"star", []string{"*"}, http.StatusNotModified},
+		{"none matches", []string{`W/"0", W/"1"`}, http.StatusOK},
+	}
+	for _, tt := range tdata {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/512b.txt", bytes.NewBuffer(nil))
+			for _, v := range tt.header {
+				req.Header.Add("If-None-Match", v)
+			}
+			got := httptest.NewRecorder()
+			hdl.ServeHTTP(got, req)
+			if got.Code != tt.status {
+				t.Error("status", got.Code, tt.status)
+			}
+		})
+	}
+}
+
+func TestETagFormat(t *testing.T) {
+	t.Parallel()
+	hdl := ZipHandler{
+		indexname: "index.html",
+		methodmap: make(map[string]map[uint16]int),
+	}
+	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	idx, ok := hdl.methodmap["512b.txt"][zip.Store]
+	if !ok {
+		t.Fatal("missing entry", "512b.txt")
+	}
+	fi := hdl.getidx(idx)
+	if fi == nil {
+		t.Fatal("missing file by index", idx)
+	}
+	want := `W/"` + strconv.FormatUint(uint64(fi.CRC32), 16) + `"`
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/512b.txt", bytes.NewBuffer(nil))
+	got := httptest.NewRecorder()
+	hdl.ServeHTTP(got, req)
+	if got.Code != http.StatusOK {
+		t.Fatal("status", got.Code)
+	}
+	if etag := got.Result().Header.Get("ETag"); etag != want {
+		t.Error("etag", etag, want)
+	}
+}
+
+func TestVaryAcceptEncoding(t *testing.T) {
+	t.Parallel()
+	hdl := ZipHandler{
+		indexname: "index.html",
+		methodmap: make(map[string]map[uint16]int),
+	}
+	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	tdata := []struct {
+		name           string
+		path           string
+		acceptEncoding string
+		ifNoneMatch    bool
+		status         int
+	}{
+		{"compressed entry", "4kb.txt", "gzip", false, http.StatusOK},
+		{"identity entry", "512b.txt", "", false, http.StatusOK},
+		{"deflate entry", "4kb.txt", "deflate", false, http.StatusOK},
+		{"not modified", "512b.txt", "", true, http.StatusNotModified},
+	}
+	for _, tt := range tdata {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/"+tt.path, bytes.NewBuffer(nil))
+			if tt.acceptEncoding != "" {
+				req.Header.Set("Accept-Encoding", tt.acceptEncoding)
+			}
+			if tt.ifNoneMatch {
+				req.Header.Set("If-None-Match", "*")
+			}
+			got := httptest.NewRecorder()
+			hdl.ServeHTTP(got, req)
+			if got.Code != tt.status {
+				t.Error("status", got.Code, tt.status)
+			}
+			if vary := got.Result().Header.Values("Vary"); !hasToken(vary, "Accept-Encoding") {
+				t.Error("missing vary", vary)
+			}
+		})
 	}
 }
 
