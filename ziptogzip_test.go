@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"hash/crc32"
@@ -419,6 +420,150 @@ func TestZiptoGzipExecuteRejectsAbsoluteEntryPath(t *testing.T) {
 	}
 	if _, err := os.Stat("/etc/evil.txt.gz"); err == nil {
 		t.Fatal("SECURITY: file escaped the output directory")
+	}
+}
+
+func createDirEntryZip(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal("create zip", err)
+	}
+	zw := zip.NewWriter(f)
+	entries := []struct {
+		name   string
+		method uint16
+		body   string
+		dir    bool
+	}{
+		{name: "a/", method: zip.Store, dir: true},
+		{name: "a/stored.txt", method: zip.Store, body: "stored"},
+		{name: "b/", method: zip.Deflate, dir: true},
+		{name: "b/deflated.txt", method: zip.Deflate, body: "deflated"},
+	}
+	for _, e := range entries {
+		fh := &zip.FileHeader{Name: e.name, Method: e.method, Modified: time.Unix(1, 0)}
+		if e.dir {
+			fh.SetMode(os.ModeDir | 0o755)
+		}
+		w, err := zw.CreateHeader(fh)
+		if err != nil {
+			t.Fatal("create header", e.name, err)
+		}
+		if e.body != "" {
+			if _, err := w.Write([]byte(e.body)); err != nil {
+				t.Fatal("write", e.name, err)
+			}
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close writer", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal("close file", err)
+	}
+}
+
+func TestZiptoGzipExecuteSkipsDirectoryEntriesFile(t *testing.T) {
+	td := t.TempDir()
+	zipname := filepath.Join(td, "dirs.zip")
+	createDirEntryZip(t, zipname)
+
+	outdir := t.TempDir()
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	oldwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal("getwd", err)
+	}
+	defer func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+		_ = os.Chdir(oldwd)
+	}()
+	globalOption.Self = false
+	globalOption.Archive = flags.Filename(zipname)
+	if err := os.Chdir(outdir); err != nil {
+		t.Fatal("chdir", err)
+	}
+
+	cmd := ZiptoGzip{All: true}
+	if err := cmd.Execute(nil); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(outdir, "a", "stored.txt"))
+	if err != nil {
+		t.Fatalf("read a/stored.txt: %v", err)
+	}
+	if string(got) != "stored" {
+		t.Errorf("a/stored.txt content = %q, want %q", string(got), "stored")
+	}
+	if st, err := os.Stat(filepath.Join(outdir, "a")); err != nil {
+		t.Errorf("stat a: %v", err)
+	} else if !st.IsDir() {
+		t.Error("a must be a directory, not a regular file")
+	}
+	if _, err := os.Stat(filepath.Join(outdir, "a", ".gz")); err == nil {
+		t.Error("a/.gz must not be created for a directory entry")
+	}
+	st, err := os.Stat(filepath.Join(outdir, "b", "deflated.txt.gz"))
+	if err != nil {
+		t.Fatalf("stat b/deflated.txt.gz: %v", err)
+	}
+	if st.Size() == 0 {
+		t.Error("b/deflated.txt.gz is empty")
+	}
+	if _, err := os.Stat(filepath.Join(outdir, "b", ".gz")); err == nil {
+		t.Error("b/.gz must not be created for a directory entry")
+	}
+}
+
+func TestZiptoGzipExecuteSkipsDirectoryEntriesTar(t *testing.T) {
+	td := t.TempDir()
+	zipname := filepath.Join(td, "dirs.zip")
+	createDirEntryZip(t, zipname)
+
+	out := filepath.Join(t.TempDir(), "out.tar")
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	defer func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	}()
+	globalOption.Self = false
+	globalOption.Archive = flags.Filename(zipname)
+
+	cmd := ZiptoGzip{All: true, Tar: out, TarFormat: "GNU"}
+	if err := cmd.Execute(nil); err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+
+	f, err := os.Open(out)
+	if err != nil {
+		t.Fatal("open tar", err)
+	}
+	defer f.Close()
+	tr := tar.NewReader(f)
+	var names []string
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("read tar: %v", err)
+		}
+		names = append(names, hdr.Name)
+	}
+	want := []string{"a/stored.txt", "b/deflated.txt.gz"}
+	if len(names) != len(want) {
+		t.Fatalf("tar entries = %v, want %v", names, want)
+	}
+	for i := range want {
+		if names[i] != want[i] {
+			t.Errorf("tar entry %d = %q, want %q", i, names[i], want[i])
+		}
 	}
 }
 

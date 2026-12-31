@@ -163,6 +163,10 @@ func (cmd *ZiptoGzip) Execute(args []string) (err error) {
 			slog.Warn("skip suspicious file", "name", i.Name)
 			continue
 		}
+		if i.FileInfo().IsDir() {
+			slog.Debug("skip directory", "name", i.Name)
+			continue
+		}
 		fname, size := cmd.namesize(i)
 		if fname == i.Name && !cmd.All {
 			continue
