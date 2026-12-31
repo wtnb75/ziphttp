@@ -242,6 +242,16 @@ func (h *ZipHandler) handle_gzip(w http.ResponseWriter, r *http.Request, filemap
 	return fmt.Errorf("not found")
 }
 
+// writeInternalServerError clears the headers that handle_pre already set for
+// the entry body and writes a 500 response, so that a failed open never looks
+// like a successful empty 200 response.
+func writeInternalServerError(w http.ResponseWriter) {
+	w.Header().Del("Content-Length")
+	w.Header().Del("Content-Encoding")
+	w.WriteHeader(http.StatusInternalServerError)
+	fmt.Fprint(w, "internal server error")
+}
+
 func (h *ZipHandler) handle_raw(w http.ResponseWriter, r *http.Request, filemap map[uint16]int, method uint16, encoding string, fname string, statuscode *int) error {
 	fi, err := h.handle_pre(w, r, filemap, method, encoding, 0, statuscode)
 	if err != nil {
@@ -252,7 +262,10 @@ func (h *ZipHandler) handle_raw(w http.ResponseWriter, r *http.Request, filemap 
 		if err != nil {
 			slog.Error("OpenRaw", "name", fi.Name, "error", err)
 			*statuscode = http.StatusInternalServerError
-			return err
+			writeInternalServerError(w)
+			// The error response is already sent: report success so that
+			// send_raw does not fall back to another encoding.
+			return nil
 		}
 		*statuscode = http.StatusOK
 		w.WriteHeader(*statuscode)
@@ -280,6 +293,7 @@ func (h *ZipHandler) handle_normal(w http.ResponseWriter, r *http.Request, filem
 		if err != nil {
 			slog.Error("Open", "name", fi.Name, "error", err)
 			*statuscode = http.StatusInternalServerError
+			writeInternalServerError(w)
 			return err
 		}
 		defer rd.Close()

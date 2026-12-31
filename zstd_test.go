@@ -3,8 +3,14 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
+
+	"github.com/jessevdk/go-flags"
+	"github.com/klauspost/compress/zstd"
 )
 
 type testZipWriter struct {
@@ -22,8 +28,7 @@ func TestMakeZstdWriter(t *testing.T) {
 	tw := &testZipWriter{}
 	MakeZstdWriter(tw, -1)
 	if tw.comp == nil {
-		// !cgo build uses no-op implementation.
-		return
+		t.Fatal("compressor not registered")
 	}
 	if tw.method != Zstd {
 		t.Error("method", tw.method)
@@ -46,8 +51,7 @@ func TestMakeZstdWriterExplicitLevel(t *testing.T) {
 	tw := &testZipWriter{}
 	MakeZstdWriter(tw, 3)
 	if tw.comp == nil {
-		// !cgo build uses no-op implementation.
-		return
+		t.Fatal("compressor not registered")
 	}
 	wr, err := tw.comp(&bytes.Buffer{})
 	if err != nil {
@@ -67,9 +71,7 @@ func TestZstdRoundTrip(t *testing.T) {
 	tw := &testZipWriter{}
 	MakeZstdWriter(tw, -1)
 	if tw.comp == nil {
-		// !cgo build uses no-op implementation; init() also never registers
-		// a real decompressor, so there's nothing to round-trip.
-		return
+		t.Fatal("compressor not registered")
 	}
 	buf := &bytes.Buffer{}
 	zw := zip.NewWriter(buf)
@@ -105,5 +107,90 @@ func TestZstdRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Errorf("round trip mismatch: got %q, want %q", got, want)
+	}
+}
+
+func TestZstdDecompressInvalidStream(t *testing.T) {
+	t.Parallel()
+	raw := []byte("not a zstd stream")
+	archive := makeRawEntryZip(t, "broken.zst", Zstd, raw)
+	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		t.Fatal("open reader", err)
+	}
+	rc, err := zr.File[0].Open()
+	if err != nil {
+		t.Fatal("open entry", err)
+	}
+	defer rc.Close()
+	if _, err := io.ReadAll(rc); err == nil {
+		t.Error("expected error reading an invalid zstd stream")
+	}
+}
+
+func TestZstdDecompressRejectsHugeWindow(t *testing.T) {
+	t.Parallel()
+	// A zstd frame header (magic, frame header descriptor, window descriptor)
+	// declaring a 256MiB window. The decoder must reject it instead of
+	// allocating that much memory.
+	raw := []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x90}
+	archive := makeRawEntryZip(t, "huge.zst", Zstd, raw)
+	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+	if err != nil {
+		t.Fatal("open reader", err)
+	}
+	rc, err := zr.File[0].Open()
+	if err != nil {
+		t.Fatal("open entry", err)
+	}
+	defer rc.Close()
+	_, err = io.ReadAll(rc)
+	if err == nil {
+		t.Fatal("expected an error for a window above 128MiB")
+	}
+	if !errors.Is(err, zstd.ErrWindowSizeExceeded) && !errors.Is(err, zstd.ErrDecoderSizeExceeded) {
+		t.Error("unexpected error", err)
+	}
+}
+
+func TestZipCmdZstdRoundTrip(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	inputdir := t.TempDir()
+	content := bytes.Repeat([]byte("hello world, zstd round trip\n"), 64)
+	if err := os.WriteFile(filepath.Join(inputdir, "hello.txt"), content, 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	output := filepath.Join(t.TempDir(), "output.zip")
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{StripRoot: true, Method: "zstd", Level: -1, Parallel: 1, SortBy: "none"}
+	if err := cmd.Execute([]string{inputdir}); err != nil {
+		t.Fatal("execute", err)
+	}
+	zr, err := zip.OpenReader(output)
+	if err != nil {
+		t.Fatal("open output", err)
+	}
+	defer zr.Close()
+	if len(zr.File) != 1 {
+		t.Fatalf("expected 1 file, got %d", len(zr.File))
+	}
+	fi := zr.File[0]
+	if fi.Method != Zstd {
+		t.Fatalf("method = %d, want zstd", fi.Method)
+	}
+	rc, err := fi.Open()
+	if err != nil {
+		t.Fatal("open entry", err)
+	}
+	defer rc.Close()
+	got, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal("read entry", err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Error("round trip mismatch")
 	}
 }
