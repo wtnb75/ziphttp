@@ -2,7 +2,9 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"hash/crc32"
 	"io"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -819,34 +822,6 @@ func TestReloadError(t *testing.T) {
 	}
 }
 
-func TestHandleSignalReloadFailureDoesNotExit(t *testing.T) {
-	oldArchive := globalOption.Archive
-	oldSelf := globalOption.Self
-	defer func() {
-		globalOption.Archive = oldArchive
-		globalOption.Self = oldSelf
-	}()
-	globalOption.Self = false
-	globalOption.Archive = flags.Filename("/not/found/archive-for-sighup.zip")
-
-	cmd := WebServer{handler: ZipHandler{methodmap: make(map[string]map[uint16]int)}}
-
-	exit := cmd.handleSignal(syscall.SIGHUP)
-	if exit {
-		t.Error("expected handleSignal(SIGHUP) to return false (keep listening) even when Reload fails")
-	}
-}
-
-func TestHandleSignalTermExits(t *testing.T) {
-	t.Parallel()
-	cmd := WebServer{}
-
-	exit := cmd.handleSignal(syscall.SIGTERM)
-	if !exit {
-		t.Error("expected handleSignal(SIGTERM) to return true (stop listening)")
-	}
-}
-
 func TestDoListen(t *testing.T) {
 	t.Parallel()
 	ln, err := do_listen("tcp:127.0.0.1:0")
@@ -984,11 +959,435 @@ func TestWebServerExecuteOpenTelemetryFallback(t *testing.T) {
 
 func TestShutdown(t *testing.T) {
 	t.Parallel()
-	cmd := WebServer{}
-	err := cmd.Shutdown()
+	cmd := &WebServer{}
+	err := cmd.Shutdown(context.Background())
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		t.Error("shutdown", err)
 	}
+}
+
+func TestWebServerShutdownTimeout(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		writeTimeout time.Duration
+		want         time.Duration
+	}{
+		{name: "default when write-timeout is zero", writeTimeout: 0, want: 30 * time.Second},
+		{name: "default when write-timeout is negative", writeTimeout: -time.Second, want: 30 * time.Second},
+		{name: "follows write-timeout", writeTimeout: 5 * time.Second, want: 5 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := &WebServer{WriteTimeout: tt.writeTimeout}
+			if got := cmd.shutdownTimeout(); got != tt.want {
+				t.Errorf("shutdownTimeout() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestShutdownAbortsBlockedResponseAtTimeout(t *testing.T) {
+	t.Parallel()
+	const timeout = 100 * time.Millisecond
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	handlerDone := make(chan struct{})
+	var once sync.Once
+	releaseHandler := func() { once.Do(func() { close(release) }) }
+	defer releaseHandler()
+
+	cmd := &WebServer{WriteTimeout: timeout}
+	cmd.server = http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		close(entered)
+		<-release
+	})}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("listen", err)
+	}
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- cmd.server.Serve(ln)
+	}()
+
+	getErr := make(chan error, 1)
+	go func() {
+		resp, err := http.Get("http://" + ln.Addr().String() + "/")
+		if err == nil {
+			resp.Body.Close()
+		}
+		getErr <- err
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not start")
+	}
+
+	start := time.Now()
+	err = cmd.Shutdown(context.Background())
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Shutdown error = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed < timeout/2 {
+		t.Errorf("Shutdown returned after %v, before the %v timeout", elapsed, timeout)
+	}
+
+	select {
+	case err := <-getErr:
+		if err == nil {
+			t.Error("expected the blocked request to be aborted, got a response")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("blocked request did not finish after Shutdown closed connections")
+	}
+
+	releaseHandler()
+	select {
+	case <-handlerDone:
+	case <-time.After(time.Second):
+		t.Error("handler did not finish")
+	}
+	select {
+	case <-serveDone:
+	case <-time.After(time.Second):
+		t.Error("Serve did not return")
+	}
+}
+
+// bigZipSize is large enough that a client that stops reading blocks the
+// handler in the middle of the response body.
+const bigZipSize = 8 << 20
+
+func TestWebServerShutdownWaitsForInFlightResponse(t *testing.T) {
+	setWebServerArchive(t, prepareBigZip(t, "big.bin", bigZipSize))
+	sigs := injectSignals(t)
+	cmd := &WebServer{WriteTimeout: 10 * time.Second}
+	addr, done := startWebServer(t, cmd)
+
+	resp, conn := startBlockedResponse(t, addr, "/big.bin")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if resp.ContentLength != bigZipSize {
+		t.Fatalf("Content-Length = %d, want %d", resp.ContentLength, bigZipSize)
+	}
+
+	sigs <- syscall.SIGTERM
+	waitListenerClosed(t, addr)
+	select {
+	case err := <-done:
+		t.Fatalf("Execute returned while the response was still in flight: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(1 << 20)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal("set read deadline", err)
+	}
+	n, err := io.Copy(io.Discard, resp.Body)
+	if err != nil {
+		t.Fatalf("read response body: %v after %d bytes", err, n)
+	}
+	if n != bigZipSize {
+		t.Fatalf("response body = %d bytes, want %d", n, bigZipSize)
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Execute did not return after the response finished")
+	}
+}
+
+func TestWebServerShutdownTimeoutCutsResponse(t *testing.T) {
+	const writeTimeout = 300 * time.Millisecond
+	setWebServerArchive(t, prepareBigZip(t, "big.bin", bigZipSize))
+	sigs := injectSignals(t)
+	cmd := &WebServer{WriteTimeout: writeTimeout}
+	addr, done := startWebServer(t, cmd)
+
+	resp, conn := startBlockedResponse(t, addr, "/big.bin")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	start := time.Now()
+	sigs <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Execute did not return after the shutdown timeout")
+	}
+	elapsed := time.Since(start)
+	if elapsed < writeTimeout/3 {
+		t.Errorf("Execute returned after %v, before the %v shutdown timeout", elapsed, writeTimeout)
+	}
+	assertResponseCutOff(t, resp, conn)
+}
+
+func TestWebServerSecondStopSignalExitsImmediately(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			setWebServerArchive(t, prepareBigZip(t, "big.bin", bigZipSize))
+			sigs := injectSignals(t)
+			cmd := &WebServer{WriteTimeout: 30 * time.Second}
+			addr, done := startWebServer(t, cmd)
+
+			resp, conn := startBlockedResponse(t, addr, "/big.bin")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+
+			sigs <- sig
+			waitListenerClosed(t, addr)
+			select {
+			case err := <-done:
+				t.Fatalf("Execute returned while the response was still in flight: %v", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+
+			// A SIGHUP during the shutdown wait must be ignored, and the
+			// second stop signal ends the process at once.
+			sigs <- syscall.SIGHUP
+			sigs <- sig
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Execute error: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Execute did not return after the second stop signal")
+			}
+			assertResponseCutOff(t, resp, conn)
+		})
+	}
+}
+
+func TestWebServerSIGHUPReloadFailureKeepsServing(t *testing.T) {
+	setWebServerArchive(t, prepare_testzip(t))
+	sigs := injectSignals(t)
+	cmd := &WebServer{WriteTimeout: 5 * time.Second}
+	addr, done := startWebServer(t, cmd)
+
+	// Point the archive at a missing file so Reload fails.
+	globalOption.Archive = flags.Filename("/not/found/archive-for-sighup.zip")
+	sigs <- syscall.SIGHUP
+
+	// Give the signal loop time to handle SIGHUP and (wrongly) exit, then
+	// check both that the server still answers and Execute is still running.
+	time.Sleep(100 * time.Millisecond)
+	resp, err := http.Get("http://" + addr + "/512b.txt")
+	if err != nil {
+		t.Fatalf("request after failed SIGHUP reload: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status after failed SIGHUP reload = %d, want 200", resp.StatusCode)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Execute returned after a failed SIGHUP reload: %v", err)
+	default:
+	}
+
+	sigs <- syscall.SIGTERM
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Execute did not return after SIGTERM")
+	}
+}
+
+// injectSignals replaces Execute's signal source for the duration of the test.
+func injectSignals(t *testing.T) chan os.Signal {
+	t.Helper()
+	old := signalChannel
+	sigs := make(chan os.Signal, 4)
+	signalChannel = func() (<-chan os.Signal, func()) {
+		return sigs, func() {}
+	}
+	t.Cleanup(func() { signalChannel = old })
+	return sigs
+}
+
+// setWebServerArchive points archiveFilename at zipname for the duration of
+// the test.
+func setWebServerArchive(t *testing.T, zipname string) {
+	t.Helper()
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	t.Cleanup(func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	})
+	globalOption.Self = false
+	globalOption.Archive = flags.Filename(zipname)
+}
+
+// freeListenAddr returns a loopback address that is free at the time of the
+// call. Execute binds the address itself, so the port cannot be left to :0.
+func freeListenAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("reserve listen address", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatal("release listen address", err)
+	}
+	return addr
+}
+
+// startWebServer runs cmd.Execute on a fresh loopback address and waits until
+// it accepts connections. The returned channel receives Execute's error.
+func startWebServer(t *testing.T, cmd *WebServer) (string, chan error) {
+	t.Helper()
+	// Execute registers its handler on http.DefaultServeMux, which panics on
+	// a second "/" registration; give each test its own mux.
+	oldMux := http.DefaultServeMux
+	http.DefaultServeMux = http.NewServeMux()
+	t.Cleanup(func() { http.DefaultServeMux = oldMux })
+	addr := freeListenAddr(t)
+	cmd.Listen = addr
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Execute(nil)
+	}()
+	waitForWebServer(t, addr, done)
+	return addr, done
+}
+
+func waitForWebServer(t *testing.T, addr string, done <-chan error) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			return
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("Execute returned before listening: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for Execute to listen on %s", addr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitListenerClosed waits until the server no longer accepts connections,
+// which means Shutdown has started and closed its listener.
+func waitListenerClosed(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err != nil {
+			return
+		}
+		conn.Close()
+		if time.Now().After(deadline) {
+			t.Fatalf("listener on %s was not closed", addr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// startBlockedResponse requests path with a tiny receive buffer and reads only
+// the response headers, so a large body stays in flight.
+func startBlockedResponse(t *testing.T, addr, path string) (*http.Response, net.Conn) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal("dial server", err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if tc, ok := conn.(*net.TCPConn); ok {
+		if err := tc.SetReadBuffer(4096); err != nil {
+			t.Fatal("set read buffer", err)
+		}
+	}
+	req := "GET " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nConnection: close\r\n\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatal("write request", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal("read response headers", err)
+	}
+	return resp, conn
+}
+
+// assertResponseCutOff checks that the server closed the connection before the
+// whole declared body could be delivered.
+func assertResponseCutOff(t *testing.T, resp *http.Response, conn net.Conn) {
+	t.Helper()
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(1 << 20)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal("set read deadline", err)
+	}
+	n, err := io.Copy(io.Discard, resp.Body)
+	if err == nil && n == resp.ContentLength {
+		t.Errorf("in-flight response completed with %d bytes instead of being cut off", n)
+	}
+}
+
+// prepareBigZip writes a zip with one deflated zero entry large enough that
+// a client that stops reading blocks the handler in the middle of the body.
+func prepareBigZip(t *testing.T, name string, size int) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "big.zip")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal("create zip", err)
+	}
+	zw := zip.NewWriter(f)
+	fw, err := zw.Create(name)
+	if err != nil {
+		_ = zw.Close()
+		_ = f.Close()
+		t.Fatal("create zip entry", err)
+	}
+	zeros := make([]byte, 32*1024)
+	for written := 0; written < size; written += len(zeros) {
+		if _, err := fw.Write(zeros[:min(len(zeros), size-written)]); err != nil {
+			_ = zw.Close()
+			_ = f.Close()
+			t.Fatal("write zip entry", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		_ = f.Close()
+		t.Fatal("close zip writer", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	return path
 }
 
 func createSimpleZip(path, name string, content []byte) error {
