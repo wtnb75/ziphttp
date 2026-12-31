@@ -798,18 +798,8 @@ func (cmd *WebServer) Execute(args []string) (err error) {
 		http.Handle("/", &cmd.handler)
 	}
 
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-
-	go func() {
-		for {
-			sig := <-sigs
-			slog.Info("caught signal", "signal", sig)
-			if cmd.handleSignal(sig) {
-				return
-			}
-		}
-	}()
+	sigs, stopSignals := signalChannel()
+	defer stopSignals()
 
 	if cmd.AutoReload {
 		wt, err := cmd.startAutoReload()
@@ -825,13 +815,93 @@ func (cmd *WebServer) Execute(args []string) (err error) {
 		return err
 	}
 	slog.Info("server starting", "listen", listener.Addr(), "pid", os.Getpid())
-	err = cmd.server.Serve(listener)
-	if err != nil && err != http.ErrServerClosed {
-		slog.Error("listen error", "error", err)
-		return err
+	return cmd.serve(listener, sigs)
+}
+
+// signalChannel returns the OS signals the webserver handles and the function
+// that stops their delivery. Tests replace it to feed signals without raising
+// real ones.
+var signalChannel = func() (<-chan os.Signal, func()) {
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	return sigs, func() { signal.Stop(sigs) }
+}
+
+// serve runs the HTTP server on listener and handles signals until a stop
+// signal starts a graceful shutdown. It returns only after the shutdown has
+// finished, so in-flight responses are not cut off by Execute returning; a
+// second stop signal while waiting aborts the remaining responses at once.
+func (cmd *WebServer) serve(listener net.Listener, sigs <-chan os.Signal) error {
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- cmd.server.Serve(listener)
+	}()
+
+	var (
+		serveErr     error
+		served       bool
+		shutdownDone chan struct{}
+		cancel       context.CancelFunc
+	)
+	defer func() {
+		if cancel != nil {
+			cancel()
+		}
+	}()
+	serveFailed := func(err error) error {
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("listen error", "error", err)
+			return err
+		}
+		return nil
 	}
-	slog.Info("server closed", "msg", err)
-	return nil
+	for {
+		select {
+		case sig := <-sigs:
+			slog.Info("caught signal", "signal", sig)
+			switch sig {
+			case syscall.SIGHUP:
+				if shutdownDone != nil {
+					slog.Info("ignore reload during shutdown", "signal", sig)
+					continue
+				}
+				if err := cmd.Reload(); err != nil {
+					slog.Error("reload failed", "error", err)
+				}
+			case syscall.SIGINT, syscall.SIGTERM:
+				if shutdownDone != nil {
+					slog.Info("second stop signal, aborting shutdown", "signal", sig)
+					cancel()
+					continue
+				}
+				ctx, cancelFunc := context.WithCancel(context.Background())
+				cancel = cancelFunc
+				done := make(chan struct{})
+				shutdownDone = done
+				go func() {
+					defer close(done)
+					if err := cmd.Shutdown(ctx); err != nil {
+						slog.Error("terminate failed", "error", err)
+					}
+				}()
+			}
+		case err := <-serveDone:
+			served = true
+			serveErr = err
+			if shutdownDone == nil {
+				return serveFailed(serveErr)
+			}
+		case <-shutdownDone:
+			if !served {
+				serveErr = <-serveDone
+			}
+			if err := serveFailed(serveErr); err != nil {
+				return err
+			}
+			slog.Info("server closed", "msg", serveErr)
+			return nil
+		}
+	}
 }
 
 // startAutoReload sets up the fsnotify watcher and its event loop for
@@ -897,27 +967,36 @@ func autoReloadLoop(wt *fsnotify.Watcher, cmd *WebServer, watchPath string) {
 	}
 }
 
-func (cmd *WebServer) Shutdown() error {
-	slog.Info("graceful shutdown")
-	return cmd.server.Shutdown(context.TODO())
+// defaultShutdownTimeout bounds the wait for in-flight responses after a
+// stop signal when --write-timeout is 0 (no write timeout).
+const defaultShutdownTimeout = 30 * time.Second
+
+// shutdownTimeout returns how long a graceful shutdown waits for in-flight
+// responses. It follows --write-timeout, which bounds a single response, and
+// falls back to defaultShutdownTimeout when --write-timeout is 0.
+func (cmd *WebServer) shutdownTimeout() time.Duration {
+	if cmd.WriteTimeout <= 0 {
+		return defaultShutdownTimeout
+	}
+	return cmd.WriteTimeout
 }
 
-// handleSignal processes one OS signal and reports whether the caller
-// should stop listening for further signals.
-func (cmd *WebServer) handleSignal(sig os.Signal) (exit bool) {
-	switch sig {
-	case syscall.SIGHUP:
-		if err := cmd.Reload(); err != nil {
-			slog.Error("reload failed", "error", err)
+// Shutdown stops accepting new connections and waits for in-flight responses
+// up to shutdownTimeout. When ctx is canceled first, or the timeout expires,
+// the remaining connections are closed so that Execute can return.
+func (cmd *WebServer) Shutdown(ctx context.Context) error {
+	slog.Info("graceful shutdown")
+	waitCtx, cancel := context.WithTimeout(ctx, cmd.shutdownTimeout())
+	defer cancel()
+	err := cmd.server.Shutdown(waitCtx)
+	if err != nil {
+		// The wait timed out or was aborted by a second signal: cut off the
+		// remaining connections so Execute can return.
+		if cerr := cmd.server.Close(); cerr != nil {
+			slog.Error("close failed", "error", cerr)
 		}
-		return false
-	case syscall.SIGINT, syscall.SIGTERM:
-		if err := cmd.Shutdown(); err != nil {
-			slog.Error("terminate failed", "error", err)
-		}
-		return true
 	}
-	return false
+	return err
 }
 
 func (cmd *WebServer) Reload() error {
