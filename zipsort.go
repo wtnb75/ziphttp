@@ -43,40 +43,25 @@ func compare_file(a, b *zip.File) bool {
 	return true
 }
 
-func prepare_output(filename string, self bool) (*os.File, *zip.Writer, error) {
-	var mode os.FileMode
-	if self {
-		mode = 0o755
-	} else {
-		mode = 0o644
-	}
-	ofp, err := os.OpenFile(filename, os.O_RDWR|os.O_CREATE, mode)
-	if err != nil {
-		slog.Error("openOutput", "path", filename, "error", err)
-		return nil, nil, err
-	}
-	err = ofp.Truncate(0)
-	if err != nil {
-		slog.Error("truncate", "path", filename, "error", err)
-		return ofp, nil, err
-	}
+func prepare_output(out *atomicOutput, self bool) (*zip.Writer, error) {
+	ofp := out.File()
 	var written int64
 	if self {
 		cmd_exc, err := os.Executable()
 		if err != nil {
 			slog.Error("cmd", "error", err)
-			return ofp, nil, err
+			return nil, err
 		}
 		cmd_fp, err := os.Open(cmd_exc)
 		if err != nil {
 			slog.Error("cmd open", "name", cmd_exc, "error", err)
-			return ofp, nil, err
+			return nil, err
 		}
 		defer cmd_fp.Close()
 		written, err = io.Copy(ofp, cmd_fp)
 		if err != nil {
-			slog.Error("cmd copy", "name", cmd_exc, "dest", filename, "error", err, "written", written)
-			return ofp, nil, err
+			slog.Error("cmd copy", "name", cmd_exc, "dest", out.target, "error", err, "written", written)
+			return nil, err
 		}
 		slog.Debug("copy", "written", written)
 		err = ofp.Sync()
@@ -87,32 +72,36 @@ func prepare_output(filename string, self bool) (*os.File, *zip.Writer, error) {
 	zipfile := zip.NewWriter(ofp)
 	slog.Debug("setoffiset", "written", written)
 	zipfile.SetOffset(written)
-	return ofp, zipfile, nil
+	return zipfile, nil
 }
 
 func (cmd *ZipSort) Execute(args []string) (err error) {
 	init_log()
-	ofp, zipfile, err := prepare_output(string(globalOption.Archive), globalOption.Self)
-	if err != nil {
-		slog.Error("open output", "path", globalOption.Archive, "error", err)
-		if zipfile != nil {
-			zipfile.Close()
-		}
-		if ofp != nil {
-			ofp.Close()
-		}
-		return err
-	}
-	defer ofp.Close()
-	defer zipfile.Close()
 	files := make(map[string]*zip.File, 0)
+	readers := make([]*zip.ReadCloser, 0, len(args))
+	closeReaders := func() error {
+		var firstErr error
+		for _, zf := range readers {
+			if err := zf.Close(); err != nil {
+				slog.Error("close reader", "error", err)
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		readers = readers[:0]
+		return firstErr
+	}
+	defer func() {
+		_ = closeReaders()
+	}()
 	for _, fname := range args {
 		zf, err := zip.OpenReader(fname)
 		if err != nil {
 			slog.Error("OpenReader", "name", fname, "error", err)
 			return err
 		}
-		defer zf.Close()
+		readers = append(readers, zf)
 		for _, f := range zf.File {
 			if ismatch(f.Name, cmd.Exclude) {
 				continue
@@ -199,29 +188,65 @@ func (cmd *ZipSort) Execute(args []string) (err error) {
 		slog.Info("no sort")
 	}
 	// output to zipfile
-	for _, name := range names {
-		rd, err := files[name].OpenRaw()
-		if err != nil {
-			slog.Error("OpenRaw", "name", files[name].Name, "arcname", name, "error", err)
-			return err
+	mode := os.FileMode(0o644)
+	if globalOption.Self {
+		mode = 0o755
+	}
+	out, err := newAtomicOutput(string(globalOption.Archive), mode)
+	if err != nil {
+		return err
+	}
+	zipfile, err := prepare_output(out, globalOption.Self)
+	if err != nil {
+		slog.Error("prepare output", "path", globalOption.Archive, "error", err)
+		out.Abort()
+		return err
+	}
+	werr := func() error {
+		for _, name := range names {
+			rd, err := files[name].OpenRaw()
+			if err != nil {
+				slog.Error("OpenRaw", "name", files[name].Name, "arcname", name, "error", err)
+				return err
+			}
+			filehead := *files[name]
+			filehead.Name = name
+			wr, err := zipfile.CreateRaw(&filehead.FileHeader)
+			if err != nil {
+				slog.Error("CreateRaw", "arcname", name, "error", err)
+				return err
+			}
+			written, err := io.Copy(wr, rd)
+			if err != nil && err != io.EOF {
+				slog.Error("copy", "arcname", name, "error", err, "written", written)
+				return err
+			}
+			slog.Debug("copied", "arcname", name, "written", written)
+			if err = zipfile.Flush(); err != nil {
+				slog.Error("flush", "arcname", name, "error", err)
+				return err
+			}
 		}
-		filehead := *files[name]
-		filehead.Name = name
-		wr, err := zipfile.CreateRaw(&filehead.FileHeader)
-		if err != nil {
-			slog.Error("CreateRaw", "arcname", name, "error", err)
-			return err
-		}
-		written, err := io.Copy(wr, rd)
-		if err != nil && err != io.EOF {
-			slog.Error("copy", "arcname", name, "error", err, "written", written)
-			return err
-		}
-		slog.Debug("copied", "arcname", name, "written", written)
-		if err = zipfile.Flush(); err != nil {
-			slog.Error("flush", "arcname", name, "error", err)
-			return err
-		}
+		return nil
+	}()
+	cerr := zipfile.Close()
+	if werr != nil {
+		out.Abort()
+		return werr
+	}
+	if cerr != nil {
+		slog.Error("close zip", "path", globalOption.Archive, "error", cerr)
+		out.Abort()
+		return cerr
+	}
+	// Close the input readers before renaming so the rename over an input file
+	// succeeds on platforms that refuse to replace open files (for example Windows).
+	if err := closeReaders(); err != nil {
+		out.Abort()
+		return err
+	}
+	if err := out.Commit(); err != nil {
+		return err
 	}
 	return nil
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -99,19 +101,29 @@ func TestCompareFile(t *testing.T) {
 func TestPrepareOutput(t *testing.T) {
 	t.Parallel()
 	t.Run("normal", func(t *testing.T) {
-		out := filepath.Join(t.TempDir(), "out.zip")
-		ofp, zw, err := prepare_output(out, false)
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "out.zip")
+		out, err := newAtomicOutput(outPath, 0o644)
 		if err != nil {
+			t.Error("newAtomicOutput", err)
+			return
+		}
+		zw, err := prepare_output(out, false)
+		if err != nil {
+			out.Abort()
 			t.Error("prepare_output", err)
 			return
 		}
 		if err = zw.Close(); err != nil {
+			out.Abort()
 			t.Error("close zip writer", err)
+			return
 		}
-		if err = ofp.Close(); err != nil {
-			t.Error("close output", err)
+		if err = out.Commit(); err != nil {
+			t.Error("commit", err)
+			return
 		}
-		st, err := os.Stat(out)
+		st, err := os.Stat(outPath)
 		if err != nil {
 			t.Error("stat", err)
 			return
@@ -119,27 +131,174 @@ func TestPrepareOutput(t *testing.T) {
 		if st.Mode()&0o111 != 0 {
 			t.Error("normal output should not be executable", st.Mode())
 		}
+		if names := dirNames(t, dir); len(names) != 1 || names[0] != "out.zip" {
+			t.Error("temp file left in output directory", names)
+		}
 	})
 	t.Run("self", func(t *testing.T) {
-		out := filepath.Join(t.TempDir(), "out-self.zip")
-		ofp, zw, err := prepare_output(out, true)
+		dir := t.TempDir()
+		outPath := filepath.Join(dir, "out-self.zip")
+		out, err := newAtomicOutput(outPath, 0o755)
 		if err != nil {
+			t.Error("newAtomicOutput", err)
+			return
+		}
+		zw, err := prepare_output(out, true)
+		if err != nil {
+			out.Abort()
 			t.Error("prepare_output self", err)
 			return
 		}
 		if err = zw.Close(); err != nil {
+			out.Abort()
 			t.Error("close zip writer", err)
+			return
 		}
-		if err = ofp.Close(); err != nil {
-			t.Error("close output", err)
+		if err = out.Commit(); err != nil {
+			t.Error("commit", err)
+			return
 		}
-		st, err := os.Stat(out)
+		st, err := os.Stat(outPath)
 		if err != nil {
 			t.Error("stat", err)
 			return
 		}
 		if st.Size() == 0 {
 			t.Error("expected copied executable contents")
+		}
+		if st.Mode()&0o111 == 0 {
+			t.Error("self output should be executable", st.Mode())
+		}
+		if names := dirNames(t, dir); len(names) != 1 || names[0] != "out-self.zip" {
+			t.Error("temp file left in output directory", names)
+		}
+	})
+}
+
+func TestAtomicOutput(t *testing.T) {
+	t.Run("commit creates target", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "out.zip")
+		out, err := newAtomicOutput(target, 0o644)
+		if err != nil {
+			t.Fatal("newAtomicOutput", err)
+		}
+		if _, err = out.File().Write([]byte("hello")); err != nil {
+			t.Fatal("write", err)
+		}
+		// before commit the target does not exist and the temp file is next to it
+		if _, err = os.Stat(target); !os.IsNotExist(err) {
+			t.Fatal("target should not exist before commit", err)
+		}
+		if names := dirNames(t, dir); len(names) != 1 {
+			t.Fatal("expected one temp file before commit", names)
+		}
+		if err = out.Commit(); err != nil {
+			t.Fatal("commit", err)
+		}
+		data, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal("read target", err)
+		}
+		if string(data) != "hello" {
+			t.Errorf("got %q, want %q", data, "hello")
+		}
+		if names := dirNames(t, dir); len(names) != 1 || names[0] != "out.zip" {
+			t.Errorf("temp file left in output directory: %v", names)
+		}
+	})
+	t.Run("commit replaces target", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "out.zip")
+		if err := os.WriteFile(target, []byte("old"), 0o644); err != nil {
+			t.Fatal("write target", err)
+		}
+		out, err := newAtomicOutput(target, 0o600)
+		if err != nil {
+			t.Fatal("newAtomicOutput", err)
+		}
+		if _, err = out.File().Write([]byte("new")); err != nil {
+			t.Fatal("write", err)
+		}
+		if err = out.Commit(); err != nil {
+			t.Fatal("commit", err)
+		}
+		data, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal("read target", err)
+		}
+		if string(data) != "new" {
+			t.Errorf("got %q, want %q", data, "new")
+		}
+		st, err := os.Stat(target)
+		if err != nil {
+			t.Fatal("stat target", err)
+		}
+		if st.Mode()&0o777 != 0o600 {
+			t.Errorf("mode not applied: %v", st.Mode())
+		}
+		if names := dirNames(t, dir); len(names) != 1 || names[0] != "out.zip" {
+			t.Errorf("temp file left in output directory: %v", names)
+		}
+	})
+	t.Run("abort keeps target and removes temp file", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "out.zip")
+		if err := os.WriteFile(target, []byte("old"), 0o644); err != nil {
+			t.Fatal("write target", err)
+		}
+		out, err := newAtomicOutput(target, 0o644)
+		if err != nil {
+			t.Fatal("newAtomicOutput", err)
+		}
+		if _, err = out.File().Write([]byte("partial")); err != nil {
+			t.Fatal("write", err)
+		}
+		out.Abort()
+		data, err := os.ReadFile(target)
+		if err != nil {
+			t.Fatal("read target", err)
+		}
+		if string(data) != "old" {
+			t.Errorf("target changed: got %q, want %q", data, "old")
+		}
+		if names := dirNames(t, dir); len(names) != 1 || names[0] != "out.zip" {
+			t.Errorf("temp file left in output directory: %v", names)
+		}
+		// abort is idempotent and commit after abort does nothing
+		out.Abort()
+		if err = out.Commit(); err != nil {
+			t.Errorf("commit after abort: %v", err)
+		}
+	})
+	t.Run("commit failure removes temp file", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "outdir")
+		if err := os.Mkdir(target, 0o755); err != nil {
+			t.Fatal("mkdir target", err)
+		}
+		out, err := newAtomicOutput(target, 0o644)
+		if err != nil {
+			t.Fatal("newAtomicOutput", err)
+		}
+		if _, err = out.File().Write([]byte("data")); err != nil {
+			t.Fatal("write", err)
+		}
+		if err = out.Commit(); err == nil {
+			t.Fatal("expected rename onto a directory to fail")
+		}
+		if names := dirNames(t, dir); len(names) != 1 || names[0] != "outdir" {
+			t.Errorf("temp file left in output directory: %v", names)
+		}
+	})
+	t.Run("missing directory fails without temp file", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "no-such-dir", "out.zip")
+		if _, err := newAtomicOutput(target, 0o644); err == nil {
+			t.Fatal("expected error for a missing directory")
+		}
+		if names := dirNames(t, dir); len(names) != 0 {
+			t.Errorf("unexpected files: %v", names)
 		}
 	})
 }
@@ -299,6 +458,219 @@ func TestZipSortExecuteOpenReaderError(t *testing.T) {
 	cmd := ZipSort{SortBy: "none"}
 	if err := cmd.Execute([]string{"/no/such/input.zip"}); err == nil {
 		t.Error("expected error opening a nonexistent input zip")
+	}
+}
+
+func readZipContents(t *testing.T, path string) map[string]string {
+	t.Helper()
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatal("open zip", path, err)
+	}
+	defer zr.Close()
+	got := make(map[string]string, len(zr.File))
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal("open entry", f.Name, err)
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatal("read entry", f.Name, err)
+		}
+		got[f.Name] = string(data)
+	}
+	return got
+}
+
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal("readdir", dir, err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestZipSortExecuteSameFile(t *testing.T) {
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	defer func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	}()
+	globalOption.Self = false
+
+	dir := t.TempDir()
+	inzip := filepath.Join(dir, "a.zip")
+	writeSortTestZip(t, inzip, []zipSortTestEntry{
+		{name: "c.txt", content: "CCCCCC", mod: time.Unix(100, 0)},
+		{name: "a.txt", content: "AAAA", mod: time.Unix(300, 0)},
+		{name: "b.txt", content: "BB", mod: time.Unix(200, 0)},
+	})
+	want := readZipContents(t, inzip)
+
+	globalOption.Archive = flags.Filename(inzip)
+	cmd := ZipSort{SortBy: "name"}
+	if err := cmd.Execute([]string{inzip}); err != nil {
+		t.Fatal("execute", err)
+	}
+
+	got := readZipContents(t, inzip)
+	if len(got) != len(want) {
+		t.Fatalf("entry count changed: got %d, want %d", len(got), len(want))
+	}
+	for name, content := range want {
+		if got[name] != content {
+			t.Errorf("entry %s: got %q, want %q", name, got[name], content)
+		}
+	}
+	names := readZipNamesInOrder(t, inzip)
+	if len(names) != 3 || names[0] != "a.txt" || names[1] != "b.txt" || names[2] != "c.txt" {
+		t.Errorf("unexpected order after sorting in place: %v", names)
+	}
+	if got := dirNames(t, dir); len(got) != 1 || got[0] != "a.zip" {
+		t.Errorf("temp file left in output directory: %v", got)
+	}
+}
+
+func TestZipSortExecutePreservesOutputOnError(t *testing.T) {
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	defer func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	}()
+	globalOption.Self = false
+
+	broken := filepath.Join(t.TempDir(), "broken.zip")
+	if err := os.WriteFile(broken, []byte("this is not a zip"), 0o644); err != nil {
+		t.Fatal("write broken zip", err)
+	}
+
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{name: "missing input", input: filepath.Join(t.TempDir(), "no-such-input.zip")},
+		{name: "broken zip", input: broken},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			outdir := t.TempDir()
+			outzip := filepath.Join(outdir, "out.zip")
+			original := []byte("EXISTING OUTPUT BYTES")
+			if err := os.WriteFile(outzip, original, 0o644); err != nil {
+				t.Fatal("write existing output", err)
+			}
+			globalOption.Archive = flags.Filename(outzip)
+			cmd := ZipSort{SortBy: "name"}
+			if err := cmd.Execute([]string{tc.input}); err == nil {
+				t.Error("expected an error")
+			}
+			got, err := os.ReadFile(outzip)
+			if err != nil {
+				t.Fatal("read output", err)
+			}
+			if !bytes.Equal(got, original) {
+				t.Errorf("existing output changed: got %q, want %q", got, original)
+			}
+			if names := dirNames(t, outdir); len(names) != 1 || names[0] != "out.zip" {
+				t.Errorf("temp file left in output directory: %v", names)
+			}
+		})
+	}
+}
+
+func TestZipSortExecuteWriteFailureLeavesNoTempFile(t *testing.T) {
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	defer func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	}()
+	globalOption.Self = false
+
+	inzip := filepath.Join(t.TempDir(), "in.zip")
+	writeSortTestZip(t, inzip, []zipSortTestEntry{
+		{name: "a.txt", content: "AAAA", mod: time.Unix(100, 0)},
+		{name: "b.txt", content: "BBBB", mod: time.Unix(200, 0)},
+	})
+	// Corrupt the local header of the first entry: zip.OpenReader reads the
+	// central directory, so opening the input succeeds, but OpenRaw fails
+	// after the output has started.
+	data, err := os.ReadFile(inzip)
+	if err != nil {
+		t.Fatal("read input", err)
+	}
+	copy(data[0:4], "XXXX")
+	if err = os.WriteFile(inzip, data, 0o644); err != nil {
+		t.Fatal("write corrupt input", err)
+	}
+
+	outdir := t.TempDir()
+	outzip := filepath.Join(outdir, "out.zip")
+	original := []byte("EXISTING OUTPUT BYTES")
+	if err := os.WriteFile(outzip, original, 0o644); err != nil {
+		t.Fatal("write existing output", err)
+	}
+	globalOption.Archive = flags.Filename(outzip)
+	cmd := ZipSort{SortBy: "name"}
+	if err := cmd.Execute([]string{inzip}); err == nil {
+		t.Error("expected an error from the corrupt local header")
+	}
+	got, err := os.ReadFile(outzip)
+	if err != nil {
+		t.Fatal("read output", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Errorf("existing output changed: got %q, want %q", got, original)
+	}
+	if names := dirNames(t, outdir); len(names) != 1 || names[0] != "out.zip" {
+		t.Errorf("temp file left in output directory: %v", names)
+	}
+}
+
+func TestZipSortExecuteSelfIsExecutable(t *testing.T) {
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	defer func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	}()
+
+	inzip := filepath.Join(t.TempDir(), "in.zip")
+	writeSortTestZip(t, inzip, []zipSortTestEntry{
+		{name: "a.txt", content: "AAAA", mod: time.Unix(100, 0)},
+	})
+	outdir := t.TempDir()
+	outzip := filepath.Join(outdir, "self.zip")
+	globalOption.Archive = flags.Filename(outzip)
+	globalOption.Self = true
+	cmd := ZipSort{SortBy: "name"}
+	if err := cmd.Execute([]string{inzip}); err != nil {
+		t.Fatal("execute", err)
+	}
+	st, err := os.Stat(outzip)
+	if err != nil {
+		t.Fatal("stat output", err)
+	}
+	if st.Mode()&0o111 == 0 {
+		t.Errorf("self output should be executable: %v", st.Mode())
+	}
+	if st.Size() == 0 {
+		t.Error("self output is empty")
+	}
+	if names := readZipNamesInOrder(t, outzip); len(names) != 1 || names[0] != "a.txt" {
+		t.Errorf("unexpected entries in self output: %v", names)
+	}
+	if names := dirNames(t, outdir); len(names) != 1 || names[0] != "self.zip" {
+		t.Errorf("temp file left in output directory: %v", names)
 	}
 }
 
