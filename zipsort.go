@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"io"
 	"log/slog"
-	"os"
 	"sort"
 	"strings"
 )
@@ -41,38 +40,6 @@ func compare_file(a, b *zip.File) bool {
 	}
 	// b: later
 	return true
-}
-
-func prepare_output(out *atomicOutput, self bool) (*zip.Writer, error) {
-	ofp := out.File()
-	var written int64
-	if self {
-		cmd_exc, err := os.Executable()
-		if err != nil {
-			slog.Error("cmd", "error", err)
-			return nil, err
-		}
-		cmd_fp, err := os.Open(cmd_exc)
-		if err != nil {
-			slog.Error("cmd open", "name", cmd_exc, "error", err)
-			return nil, err
-		}
-		defer cmd_fp.Close()
-		written, err = io.Copy(ofp, cmd_fp)
-		if err != nil {
-			slog.Error("cmd copy", "name", cmd_exc, "dest", out.target, "error", err, "written", written)
-			return nil, err
-		}
-		slog.Debug("copy", "written", written)
-		err = ofp.Sync()
-		if err != nil {
-			slog.Error("sync", "name", cmd_exc, "error", err)
-		}
-	}
-	zipfile := zip.NewWriter(ofp)
-	slog.Debug("setoffiset", "written", written)
-	zipfile.SetOffset(written)
-	return zipfile, nil
 }
 
 func (cmd *ZipSort) Execute(args []string) (err error) {
@@ -188,11 +155,7 @@ func (cmd *ZipSort) Execute(args []string) (err error) {
 		slog.Info("no sort")
 	}
 	// output to zipfile
-	mode := os.FileMode(0o644)
-	if globalOption.Self {
-		mode = 0o755
-	}
-	out, err := newAtomicOutput(string(globalOption.Archive), mode)
+	out, err := newOutputFile(string(globalOption.Archive), outputMode(string(globalOption.Archive), globalOption.Self))
 	if err != nil {
 		return err
 	}
