@@ -10,6 +10,10 @@ import (
 	"github.com/DataDog/zstd"
 )
 
+func zstdAvailable() bool {
+	return true
+}
+
 func MakeZstdWriter(zipfile MyZipWriter, level int) {
 	slog.Debug("set compression level for zstd(1 to 20)", "level", level)
 	zipfile.RegisterCompressor(Zstd, func(out io.Writer) (io.WriteCloser, error) {
