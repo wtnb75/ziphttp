@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestCopyGzip(t *testing.T) {
@@ -330,6 +332,68 @@ func TestLinkRelativeHTMLParseError(t *testing.T) {
 	err := LinkRelative_html("http://example.com/index.html", errReader{}, buf)
 	if err == nil {
 		t.Error("expected parse error")
+	}
+}
+
+type trackingReadCloser struct {
+	r      io.Reader
+	closed bool
+}
+
+func (t *trackingReadCloser) Read(p []byte) (int, error) {
+	return t.r.Read(p)
+}
+
+func (t *trackingReadCloser) Close() error {
+	t.closed = true
+	return nil
+}
+
+func TestCompressWorkerRecordsErrorAndDrains(t *testing.T) {
+	t.Parallel()
+	zw := zip.NewWriter(&bytes.Buffer{})
+	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+		return nil, fmt.Errorf("compressor unavailable")
+	})
+	jobs := make(chan CompressWork)
+	cerr := &compressError{}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		CompressWorker("test", zw, jobs, cerr)
+	})
+	names := []string{"first.txt", "second.txt"}
+	readers := make([]*trackingReadCloser, len(names))
+	go func() {
+		for i, name := range names {
+			r := &trackingReadCloser{r: strings.NewReader("payload")}
+			readers[i] = r
+			jobs <- CompressWork{
+				Header: &zip.FileHeader{Name: name, Method: zip.Deflate},
+				Reader: r,
+			}
+		}
+		close(jobs)
+	}()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("CompressWorker did not drain the remaining jobs")
+	}
+	if cerr.get() == nil {
+		t.Error("expected the worker error to be recorded")
+	}
+	for i, r := range readers {
+		if r == nil {
+			t.Fatal("job not sent", names[i])
+		}
+		if !r.closed {
+			t.Error("job reader not closed", names[i])
+		}
 	}
 }
 

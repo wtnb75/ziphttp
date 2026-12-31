@@ -6,6 +6,10 @@ import (
 	"log/slog"
 )
 
+func zstdAvailable() bool {
+	return false
+}
+
 func MakeZstdWriter(zipfile MyZipWriter, level int) {
 	slog.Warn("zstd not supported")
 }

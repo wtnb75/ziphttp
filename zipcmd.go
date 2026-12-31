@@ -230,20 +230,48 @@ func (cmd *ZipCmd) sort_files(files []*zip.File) {
 	}
 }
 
+// validCompressLevel reports whether level is accepted for the method.
+// -1 selects the library default.
+func validCompressLevel(method string, level int) bool {
+	switch method {
+	case "deflate":
+		return level >= -2 && level <= 9
+	case "zopfli":
+		return level >= -1 // iterations; -1 means the default (15)
+	case "brotli":
+		return level >= 0 && level <= 11
+	case "zstd":
+		return level == -1 || (level >= 1 && level <= 20)
+	case "store":
+		return level == -1
+	}
+	return false
+}
+
 func (cmd *ZipCmd) validate(args []string) (err error) {
 	if cmd.Parallel == 0 {
 		cmd.Parallel = uint(runtime.NumCPU())
 	}
+	method := cmd.Method
 	switch cmd.Method {
 	case "brotli":
 		cmd.method = Brotli
 		slog.Warn("incompatible compressor", "method", cmd.Method)
 	case "zstd":
+		if !zstdAvailable() {
+			return fmt.Errorf("compression method %q is not available in this build (requires cgo)", cmd.Method)
+		}
 		cmd.method = Zstd
 	case "store":
 		cmd.method = zip.Store
-	default:
+	case "zopfli":
 		cmd.method = zip.Deflate
+	default:
+		method = "deflate"
+		cmd.method = zip.Deflate
+	}
+	if !validCompressLevel(method, cmd.Level) {
+		return fmt.Errorf("compress-level %d is out of range for method %q", cmd.Level, cmd.Method)
 	}
 	return nil
 }
@@ -351,7 +379,7 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 	return nil
 }
 
-func (cmd *ZipCmd) boot_workers(wgp *sync.WaitGroup) (jobs chan CompressWork, tempdir string, err error) {
+func (cmd *ZipCmd) boot_workers(wgp *sync.WaitGroup, cerr *compressError) (jobs chan CompressWork, tempdir string, err error) {
 	// 0-th zipio is for passthru, 1 to N-th zipio have workers
 	switch cmd.Method {
 	case "zopfli":
@@ -392,7 +420,7 @@ func (cmd *ZipCmd) boot_workers(wgp *sync.WaitGroup) (jobs chan CompressWork, te
 		cmd.makewriter(wr)
 		if i != 0 {
 			wgp.Go(func() {
-				CompressWorker(fmt.Sprint(i), wr, jobs)
+				CompressWorker(fmt.Sprint(i), wr, jobs, cerr)
 			})
 		}
 	}
@@ -522,7 +550,8 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 	}()
 	// boot workers
 	var wgp sync.WaitGroup
-	jobs, tempdir, err := cmd.boot_workers(&wgp)
+	cerr := &compressError{}
+	jobs, tempdir, err := cmd.boot_workers(&wgp, cerr)
 	if tempdir != "" {
 		defer func() {
 			if err := os.RemoveAll(tempdir); err != nil {
@@ -546,14 +575,19 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 		cmd.SiteMap = ""
 	}
 	// process nametable
-	if err = cmd.compress_process(&sitemap, misc_writer, jobs); err != nil {
-		slog.Error("compress failed", "error", err)
-		return err
-	}
+	perr := cmd.compress_process(&sitemap, misc_writer, jobs)
 	slog.Debug("close jobs")
 	close(jobs)
 	slog.Debug("before wait")
 	wgp.Wait()
+	if perr != nil {
+		slog.Error("compress failed", "error", perr)
+		return perr
+	}
+	if err = cerr.get(); err != nil {
+		slog.Error("compress worker", "error", err)
+		return err
+	}
 	slog.Debug("close zipio[0]", "zipio[0]", cmd.zipios[0])
 	if err = misc_writer.Close(); err != nil {
 		slog.Error("misc writer close", "error", err)

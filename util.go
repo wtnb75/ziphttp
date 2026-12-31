@@ -340,7 +340,44 @@ type CompressWork struct {
 	MyURL  string
 }
 
-func CompressWorker(name string, wr *zip.Writer, ch <-chan CompressWork) {
+// compressError holds the first error reported by a compression worker.
+type compressError struct {
+	mu  sync.Mutex
+	err error
+}
+
+func (c *compressError) set(err error) {
+	if err == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		c.err = err
+	}
+}
+
+func (c *compressError) get() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func closeJobReader(name string, job CompressWork) {
+	clos, ok := job.Reader.(io.ReadCloser)
+	if !ok || clos == nil {
+		return
+	}
+	if err := clos.Close(); err != nil {
+		slog.Error("close", "path", name, "name", job.Header.Name, "error", err)
+	}
+}
+
+// CompressWorker writes the jobs it receives to wr until ch is closed. On the
+// first failure it records the error and drains the remaining jobs without
+// writing them, closing their readers, so that the producer never blocks and
+// Execute can fail after the workers exit.
+func CompressWorker(name string, wr *zip.Writer, ch <-chan CompressWork, cerr *compressError) {
 	for {
 		job, ok := <-ch
 		if !ok {
@@ -350,27 +387,31 @@ func CompressWorker(name string, wr *zip.Writer, ch <-chan CompressWork) {
 			}
 			return
 		}
+		if cerr.get() != nil {
+			slog.Debug("drain work", "name", name, "job", job.Header.Name)
+			closeJobReader(name, job)
+			continue
+		}
 		slog.Debug("work", "name", name, "job", job.Header.Name, "method", job.Header.Method)
 		fp, err := wr.CreateHeader(job.Header)
 		if err != nil {
 			slog.Error("CreateHeader", "name", job.Header.Name, "method", job.Header.Method, "error", err)
-			return
+			cerr.set(fmt.Errorf("create header %s: %w", job.Header.Name, err))
+			closeJobReader(name, job)
+			continue
 		}
 		written, err := filtercopy(fp, job.Reader, job.MyURL)
 		if err != nil {
 			slog.Error("Copy", "path", name, "url", job.MyURL, "error", err, "written", written)
-			return
+			cerr.set(fmt.Errorf("compress %s: %w", job.Header.Name, err))
+			closeJobReader(name, job)
+			continue
 		}
 		slog.Debug("Copy", "path", name, "url", job.MyURL, "name", job.Header.Name, "written", written)
 		if err = wr.Flush(); err != nil {
 			slog.Error("flush", "path", name, "name", job.Header.Name, "url", job.MyURL, "error", err, "written", written)
 		}
-		clos := job.Reader.(io.ReadCloser)
-		if clos != nil {
-			if err = clos.Close(); err != nil {
-				slog.Error("close", "path", name, "url", job.MyURL, "error", err)
-			}
-		}
+		closeJobReader(name, job)
 	}
 }
 

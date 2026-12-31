@@ -303,6 +303,204 @@ func TestZipcmdFromDir(t *testing.T) {
 	}
 }
 
+// corruptZipFile writes a ZIP file whose entries have valid central directory
+// records but broken compressed data, so reading any entry fails.
+func corruptZipFile(t *testing.T, names []string) string {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	zw := zip.NewWriter(buf)
+	for _, name := range names {
+		fh := &zip.FileHeader{Name: name, Method: zip.Deflate}
+		w, err := zw.CreateHeader(fh)
+		if err != nil {
+			t.Fatal("create entry", name, err)
+		}
+		if _, err := w.Write([]byte(strings.Repeat(name+"\n", 100))); err != nil {
+			t.Fatal("write entry", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	raw := buf.Bytes()
+	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal("reopen zip", err)
+	}
+	for _, zf := range zr.File {
+		off, err := zf.DataOffset()
+		if err != nil {
+			t.Fatal("data offset", zf.Name, err)
+		}
+		if off <= 0 || int(off) >= len(raw) {
+			t.Fatal("unexpected data offset", zf.Name, off)
+		}
+		raw[off] ^= 0xff // corrupt the first byte of the deflate stream
+	}
+	path := filepath.Join(t.TempDir(), "corrupt.zip")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal("write corrupt zip", err)
+	}
+	return path
+}
+
+func TestZipCmdCompressFailureKeepsOutput(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	input := corruptZipFile(t, []string{"bad.txt"})
+	output := filepath.Join(t.TempDir(), "output.zip")
+	original := []byte("existing output must stay")
+	if err := os.WriteFile(output, original, 0o644); err != nil {
+		t.Fatal("write output", err)
+	}
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{input}); err == nil {
+		t.Fatal("expected Execute to fail when a worker fails to compress")
+	}
+	got, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal("read output", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Error("existing output changed", string(got))
+	}
+}
+
+func TestZipCmdCompressFailureParallelOne(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	names := make([]string, 50)
+	for i := range names {
+		names[i] = fmt.Sprintf("file-%02d.txt", i)
+	}
+	input := corruptZipFile(t, names)
+	output := filepath.Join(t.TempDir(), "output.zip")
+	original := []byte("keep this output")
+	if err := os.WriteFile(output, original, 0o644); err != nil {
+		t.Fatal("write output", err)
+	}
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Execute([]string{input})
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("expected Execute to fail when all 50 entries fail to compress")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Execute did not finish with -p 1 (deadlock)")
+	}
+	got, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal("read output", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Error("existing output changed", string(got))
+	}
+}
+
+func TestZipCmdValidateLevel(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		method  string
+		level   int
+		wantErr bool
+	}{
+		{"deflate default", "deflate", -1, false},
+		{"deflate min", "deflate", -2, false},
+		{"deflate max", "deflate", 9, false},
+		{"deflate too high", "deflate", 10, true},
+		{"deflate too low", "deflate", -3, true},
+		{"zopfli default", "zopfli", -1, false},
+		{"zopfli one", "zopfli", 1, false},
+		{"zopfli negative", "zopfli", -2, true},
+		{"brotli min", "brotli", 0, false},
+		{"brotli max", "brotli", 11, false},
+		{"brotli too high", "brotli", 12, true},
+		{"brotli too low", "brotli", -2, true},
+		{"zstd default", "zstd", -1, !zstdAvailable()},
+		{"zstd min", "zstd", 1, !zstdAvailable()},
+		{"zstd max", "zstd", 20, !zstdAvailable()},
+		{"zstd zero", "zstd", 0, true},
+		{"zstd too high", "zstd", 21, true},
+		{"store default", "store", -1, false},
+		{"store level", "store", 1, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := ZipCmd{Method: tc.method, Level: tc.level, Parallel: 1}
+			err := cmd.validate(nil)
+			if tc.wantErr && err == nil {
+				t.Error("expected error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Error("unexpected error", err)
+			}
+		})
+	}
+}
+
+func TestZipCmdRejectsInvalidLevelBeforeReadingInput(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	tests := []struct {
+		name   string
+		method string
+		level  int
+	}{
+		{"deflate too high", "deflate", 10},
+		{"deflate too low", "deflate", -3},
+		{"zopfli negative", "zopfli", -2},
+		{"brotli too high", "brotli", 12},
+		{"brotli too low", "brotli", -2},
+		{"zstd zero", "zstd", 0},
+		{"zstd too high", "zstd", 21},
+		{"store level", "store", 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			inputdir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(inputdir, "a.txt"), []byte("hello"), 0o600); err != nil {
+				t.Fatal("write input", err)
+			}
+			output := filepath.Join(t.TempDir(), "output.zip")
+			original := []byte("existing output")
+			if err := os.WriteFile(output, original, 0o644); err != nil {
+				t.Fatal("write output", err)
+			}
+			globalOption.Archive = flags.Filename(output)
+			cmd := ZipCmd{Method: tc.method, Level: tc.level, Parallel: 1, SortBy: "none"}
+			if err := cmd.Execute([]string{inputdir}); err == nil {
+				t.Fatal("expected error for out of range compress level")
+			}
+			if len(cmd.nametable) != 0 {
+				t.Error("input was read before validation", len(cmd.nametable))
+			}
+			if len(cmd.zipios) != 0 {
+				t.Error("workers were started before validation", len(cmd.zipios))
+			}
+			got, err := os.ReadFile(output)
+			if err != nil {
+				t.Fatal("read output", err)
+			}
+			if !bytes.Equal(got, original) {
+				t.Error("existing output changed", string(got))
+			}
+		})
+	}
+}
+
 func zipcmd_helper_inittest(t *testing.T) (dirname string, zipname string, err error) {
 	t.Helper()
 	testdata := "hello world\n"
