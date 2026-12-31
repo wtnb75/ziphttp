@@ -89,7 +89,7 @@ func NewChooseFileFromDir(root, name string) (*ChooseFile, error) {
 	st, err := os.Stat(realpath)
 	if err != nil {
 		slog.Error("stat", "path", realpath, "error", err)
-		return nil, fmt.Errorf("stat %s: %w", realpath, err)
+		return nil, err
 	}
 	return &ChooseFile{
 		Root:             root,
@@ -159,31 +159,31 @@ func ChooseFromNoCRC(input []*ChooseFile) *ChooseFile {
 	return tmp[0]
 }
 
-func ChooseFromLast(input []*ChooseFile, baseurl string) *ChooseFile {
+func ChooseFromLast(input []*ChooseFile, baseurl string) (*ChooseFile, error) {
 	if len(input) == 0 {
-		return nil
+		return nil, fmt.Errorf("no candidate files")
 	}
 	if len(input) == 1 {
-		return input[0]
+		return input[0], nil
 	}
 	chosen := input[len(input)-1]
 	if err := chosen.FixCRC(baseurl); err != nil {
 		slog.Error("cannot calculate crc", "file", chosen.Name, "error", err)
-		return chosen
+		return chosen, nil
 	}
 	slog.Debug("last crc", "value", chosen.CRC32)
 	for idx, v := range input {
 		if err := v.FixCRC(baseurl); err != nil {
 			slog.Error("cannot calculate crc", "file", v.Name, "error", err)
-			continue
+			return nil, fmt.Errorf("crc %s: %w", filepath.Join(v.Root, v.Name), err)
 		}
 		slog.Debug("n-th crc", "n", idx, "value", v.CRC32)
 		if v.CRC32 == chosen.CRC32 {
 			slog.Debug("choose first", "root", v.Root)
-			return v
+			return v, nil
 		}
 	}
-	return chosen
+	return chosen, nil
 }
 
 func (c *ChooseFile) OpenRaw() (io.Reader, error) {

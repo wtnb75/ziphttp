@@ -242,7 +242,10 @@ func TestChooseFromLast(t *testing.T) {
 		{Root: td, Name: "b.txt"},
 		{Root: td, Name: "c.txt"},
 	}
-	res := ChooseFromLast(input, "")
+	res, err := ChooseFromLast(input, "")
+	if err != nil {
+		t.Fatal("ChooseFromLast", err)
+	}
 	if res != input[0] {
 		t.Error("expected first matching crc", res)
 	}
@@ -268,7 +271,10 @@ func TestChooseFromLastNoMatch(t *testing.T) {
 		{Root: td, Name: "b.txt"},
 		{Root: td, Name: "c.txt"},
 	}
-	res := ChooseFromLast(input, "")
+	res, err := ChooseFromLast(input, "")
+	if err != nil {
+		t.Fatal("ChooseFromLast", err)
+	}
 	if res != input[2] {
 		t.Error("expected last when no crc match", res)
 	}
@@ -285,9 +291,35 @@ func TestChooseFromLastChosenFixCRCError(t *testing.T) {
 		{Root: td, Name: "ok.txt"},
 		{Root: td, Name: "missing.txt"},
 	}
-	res := ChooseFromLast(input, "")
+	res, err := ChooseFromLast(input, "")
+	if err != nil {
+		t.Fatal("ChooseFromLast", err)
+	}
 	if res != input[1] {
 		t.Error("expected chosen(last) on crc error", res)
+	}
+}
+
+func TestChooseFromLastCandidateFixCRCError(t *testing.T) {
+	t.Parallel()
+	td := t.TempDir()
+	if err := os.WriteFile(filepath.Join(td, "ok.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal("write ok", err)
+	}
+	missing := filepath.Join(td, "missing.txt")
+	input := []*ChooseFile{
+		{Root: td, Name: "missing.txt"},
+		{Root: td, Name: "ok.txt"},
+	}
+	res, err := ChooseFromLast(input, "")
+	if err == nil {
+		t.Fatal("expected error when a candidate FixCRC fails")
+	}
+	if res != nil {
+		t.Error("expected nil result", res)
+	}
+	if !strings.Contains(err.Error(), missing) {
+		t.Errorf("error %q does not contain path %q", err, missing)
 	}
 }
 

@@ -238,7 +238,7 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 		st, err := os.Stat(dirname)
 		if err != nil {
 			slog.Error("stat", "path", dirname, "error", err)
-			setErr(fmt.Errorf("stat %s: %w", dirname, err))
+			setErr(err)
 			continue
 		}
 		if st.IsDir() {
@@ -480,7 +480,11 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 			if err != nil {
 				slog.Error("cannot join url", "baseurl", cmd.BaseURL, "path", k, "error", err)
 			}
-			target = ChooseFromLast(vv, baseurl)
+			target, err = ChooseFromLast(vv, baseurl)
+			if err != nil {
+				slog.Error("choose", "name", k, "error", err)
+				return err
+			}
 		} else {
 			baseurl, err := url.JoinPath(cmd.BaseURL, k)
 			if err != nil {

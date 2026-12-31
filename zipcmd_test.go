@@ -1500,6 +1500,9 @@ func TestZipCmdInvalidInputFailsWithPath(t *testing.T) {
 		{
 			name: "broken symlink in directory",
 			setup: func(t *testing.T) (string, string) {
+				if runtime.GOOS == "windows" {
+					t.Skip("symlinks are not always available on windows")
+				}
 				dir := t.TempDir()
 				if err := os.WriteFile(filepath.Join(dir, "ok.txt"), []byte("ok"), 0o600); err != nil {
 					t.Fatal("write ok", err)
@@ -1514,6 +1517,9 @@ func TestZipCmdInvalidInputFailsWithPath(t *testing.T) {
 		{
 			name: "unreadable file in directory",
 			setup: func(t *testing.T) (string, string) {
+				if runtime.GOOS == "windows" {
+					t.Skip("chmod 000 does not prevent reading on windows")
+				}
 				if os.Geteuid() == 0 {
 					t.Skip("root can read chmod 000 files")
 				}
@@ -1537,6 +1543,9 @@ func TestZipCmdInvalidInputFailsWithPath(t *testing.T) {
 		{
 			name: "unreadable directory",
 			setup: func(t *testing.T) (string, string) {
+				if runtime.GOOS == "windows" {
+					t.Skip("chmod 000 does not prevent reading on windows")
+				}
 				if os.Geteuid() == 0 {
 					t.Skip("root can read chmod 000 directories")
 				}
@@ -1590,6 +1599,9 @@ func TestZipCmdInvalidInputFailsWithPath(t *testing.T) {
 }
 
 func TestZipCmdExcludeBrokenSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks are not always available on windows")
+	}
 	orig_global := globalOption
 	defer func() {
 		globalOption = orig_global
@@ -1608,4 +1620,54 @@ func TestZipCmdExcludeBrokenSymlink(t *testing.T) {
 		t.Fatal("excluded broken symlink must not fail", err)
 	}
 	zipcmd_helper_check(t, output, []string{"ok.txt"})
+}
+
+func TestZipCmdChooseLastUnreadableCandidate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 000 does not prevent reading on windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can read chmod 000 files")
+	}
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	first := filepath.Join(dirA, "dup.txt")
+	second := filepath.Join(dirB, "dup.txt")
+	if err := os.WriteFile(first, []byte("first"), 0o600); err != nil {
+		t.Fatal("write first", err)
+	}
+	if err := os.WriteFile(second, []byte("second"), 0o600); err != nil {
+		t.Fatal("write second", err)
+	}
+	if err := os.Chmod(first, 0); err != nil {
+		t.Fatal("chmod first", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(first, 0o600)
+	})
+	output := filepath.Join(t.TempDir(), "output.zip")
+	original := []byte("existing output")
+	if err := os.WriteFile(output, original, 0o644); err != nil {
+		t.Fatal("write output", err)
+	}
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Last: true, StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	err := cmd.Execute([]string{dirA, dirB})
+	if err == nil {
+		t.Fatal("expected error for unreadable candidate")
+	}
+	if !strings.Contains(err.Error(), first) {
+		t.Errorf("error %q does not contain path %q", err, first)
+	}
+	got, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal("read output", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Error("existing output changed", string(got))
+	}
 }
