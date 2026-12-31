@@ -516,8 +516,17 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 	}
 	if err != nil {
 		slog.Error("boot workers", "error", err)
+		if jobs != nil {
+			close(jobs)
+			wgp.Wait()
+		}
 		return err
 	}
+	stopWorkers := sync.OnceFunc(func() {
+		close(jobs)
+		wgp.Wait()
+	})
+	defer stopWorkers()
 	misc_writer, err := cmd.zipios[0].Writer()
 	if err != nil {
 		slog.Error("misc writer", "error", err)
@@ -536,9 +545,7 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 	// process nametable
 	perr := cmd.compress_process(&sitemap, misc_writer, jobs)
 	slog.Debug("close jobs")
-	close(jobs)
-	slog.Debug("before wait")
-	wgp.Wait()
+	stopWorkers()
 	if perr != nil {
 		slog.Error("compress failed", "error", perr)
 		return perr

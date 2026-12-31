@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -31,7 +32,36 @@ type atomicOutput struct {
 // inject a failing temporary file.
 var newOutputFile = newAtomicOutput
 
+// resolveOutputTarget follows a symlink chain at target so that Committing
+// updates the linked file instead of replacing the symlink itself. A target
+// that does not exist yet is returned unchanged.
+func resolveOutputTarget(target string) (string, error) {
+	path := target
+	for range 40 {
+		st, err := os.Lstat(path)
+		if err != nil || st.Mode()&os.ModeSymlink == 0 {
+			return path, nil
+		}
+		link, err := os.Readlink(path)
+		if err != nil {
+			slog.Error("readlink", "path", path, "error", err)
+			return "", err
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(path), link)
+		}
+		path = filepath.Clean(link)
+	}
+	return "", fmt.Errorf("too many symlinks resolving output path %q", target)
+}
+
 func newAtomicOutput(target string, mode os.FileMode) (*atomicOutput, error) {
+	resolved, err := resolveOutputTarget(target)
+	if err != nil {
+		slog.Error("resolve output", "path", target, "error", err)
+		return nil, err
+	}
+	target = resolved
 	dir := filepath.Dir(target)
 	base := filepath.Base(target)
 	tmp, err := os.CreateTemp(dir, "."+base+".tmp-*")
