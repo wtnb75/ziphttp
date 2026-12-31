@@ -1433,3 +1433,179 @@ func TestZipCmdCommitFailureLeavesNoTempFile(t *testing.T) {
 		t.Errorf("temp file left in output directory: %v", names)
 	}
 }
+
+func TestZipCmdChooseLastSingleFile(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	input := filepath.Join(t.TempDir(), "single.txt")
+	if err := os.WriteFile(input, []byte("hello last\n"), 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	output := filepath.Join(t.TempDir(), "output.zip")
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Last: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{input}); err != nil {
+		t.Fatal("execute", err)
+	}
+	zr, err := zip.OpenReader(output)
+	if err != nil {
+		t.Fatal("open output", err)
+	}
+	defer zr.Close()
+	if len(zr.File) != 1 || zr.File[0].Name != "single.txt" {
+		t.Fatalf("unexpected entries: %v", zr.File)
+	}
+	rc, err := zr.File[0].Open()
+	if err != nil {
+		t.Fatal("open entry", err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal("read entry", err)
+	}
+	if string(data) != "hello last\n" {
+		t.Error("content mismatch", string(data))
+	}
+}
+
+func TestZipCmdInvalidInputFailsWithPath(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	tests := []struct {
+		name  string
+		setup func(t *testing.T) (input string, wantPath string)
+	}{
+		{
+			name: "missing input",
+			setup: func(t *testing.T) (string, string) {
+				missing := filepath.Join(t.TempDir(), "missing")
+				return missing, missing
+			},
+		},
+		{
+			name: "broken zip input",
+			setup: func(t *testing.T) (string, string) {
+				bad := filepath.Join(t.TempDir(), "broken.zip")
+				if err := os.WriteFile(bad, []byte("not a zip"), 0o600); err != nil {
+					t.Fatal("write broken zip", err)
+				}
+				return bad, bad
+			},
+		},
+		{
+			name: "broken symlink in directory",
+			setup: func(t *testing.T) (string, string) {
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "ok.txt"), []byte("ok"), 0o600); err != nil {
+					t.Fatal("write ok", err)
+				}
+				link := filepath.Join(dir, "broken")
+				if err := os.Symlink(filepath.Join(dir, "no-such-target"), link); err != nil {
+					t.Fatal("symlink", err)
+				}
+				return dir, link
+			},
+		},
+		{
+			name: "unreadable file in directory",
+			setup: func(t *testing.T) (string, string) {
+				if os.Geteuid() == 0 {
+					t.Skip("root can read chmod 000 files")
+				}
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "ok.txt"), []byte("ok"), 0o600); err != nil {
+					t.Fatal("write ok", err)
+				}
+				secret := filepath.Join(dir, "secret.txt")
+				if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+					t.Fatal("write secret", err)
+				}
+				if err := os.Chmod(secret, 0); err != nil {
+					t.Fatal("chmod secret", err)
+				}
+				t.Cleanup(func() {
+					_ = os.Chmod(secret, 0o600)
+				})
+				return dir, secret
+			},
+		},
+		{
+			name: "unreadable directory",
+			setup: func(t *testing.T) (string, string) {
+				if os.Geteuid() == 0 {
+					t.Skip("root can read chmod 000 directories")
+				}
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "ok.txt"), []byte("ok"), 0o600); err != nil {
+					t.Fatal("write ok", err)
+				}
+				sub := filepath.Join(dir, "sub")
+				if err := os.Mkdir(sub, 0o755); err != nil {
+					t.Fatal("mkdir sub", err)
+				}
+				if err := os.WriteFile(filepath.Join(sub, "hidden.txt"), []byte("hidden"), 0o600); err != nil {
+					t.Fatal("write hidden", err)
+				}
+				if err := os.Chmod(sub, 0); err != nil {
+					t.Fatal("chmod sub", err)
+				}
+				t.Cleanup(func() {
+					_ = os.Chmod(sub, 0o755)
+				})
+				return dir, sub
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			input, wantPath := tc.setup(t)
+			output := filepath.Join(t.TempDir(), "output.zip")
+			original := []byte("existing output")
+			if err := os.WriteFile(output, original, 0o644); err != nil {
+				t.Fatal("write output", err)
+			}
+			globalOption.Archive = flags.Filename(output)
+			cmd := ZipCmd{Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+			err := cmd.Execute([]string{input})
+			if err == nil {
+				t.Fatal("expected error for invalid input")
+			}
+			if !strings.Contains(err.Error(), wantPath) {
+				t.Errorf("error %q does not contain path %q", err, wantPath)
+			}
+			got, err := os.ReadFile(output)
+			if err != nil {
+				t.Fatal("read output", err)
+			}
+			if !bytes.Equal(got, original) {
+				t.Error("existing output changed", string(got))
+			}
+		})
+	}
+}
+
+func TestZipCmdExcludeBrokenSymlink(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ok.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal("write ok", err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, "broken")); err != nil {
+		t.Fatal("symlink", err)
+	}
+	output := filepath.Join(t.TempDir(), "output.zip")
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Exclude: []string{"broken"}, StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{dir}); err != nil {
+		t.Fatal("excluded broken symlink must not fail", err)
+	}
+	zipcmd_helper_check(t, output, []string{"ok.txt"})
+}

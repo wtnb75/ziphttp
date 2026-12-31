@@ -84,19 +84,19 @@ func (c DiffCRC) Less(i, j int) bool {
 	return true
 }
 
-func NewChooseFileFromDir(root, name string) *ChooseFile {
+func NewChooseFileFromDir(root, name string) (*ChooseFile, error) {
 	realpath := filepath.Join(root, name)
 	st, err := os.Stat(realpath)
 	if err != nil {
-		slog.Error("stat", "error", err)
-		return nil
+		slog.Error("stat", "path", realpath, "error", err)
+		return nil, fmt.Errorf("stat %s: %w", realpath, err)
 	}
 	return &ChooseFile{
 		Root:             root,
 		Name:             name,
 		ModTime:          st.ModTime(),
 		UncompressedSize: uint64(st.Size()),
-	}
+	}, nil
 }
 
 func NewChooseFileFromZip(zipname string, root *zip.ReadCloser, zf *zip.File) *ChooseFile {
@@ -112,12 +112,12 @@ func NewChooseFileFromZip(zipname string, root *zip.ReadCloser, zf *zip.File) *C
 	}
 }
 
-func ChooseFrom(input []*ChooseFile, baseurl string) *ChooseFile {
+func ChooseFrom(input []*ChooseFile, baseurl string) (*ChooseFile, error) {
 	if len(input) == 0 {
-		return nil
+		return nil, fmt.Errorf("no candidate files")
 	}
 	if len(input) == 1 {
-		return input[0]
+		return input[0], nil
 	}
 	// group by CRC32
 	group := map[uint32][]*ChooseFile{}
@@ -125,7 +125,7 @@ func ChooseFrom(input []*ChooseFile, baseurl string) *ChooseFile {
 		if v.CRC32 == 0 {
 			if err := v.FixCRC(baseurl); err != nil {
 				slog.Error("cannot calculate CRC", "root", v.Root, "name", v.Name, "error", err)
-				continue
+				return nil, fmt.Errorf("crc %s: %w", filepath.Join(v.Root, v.Name), err)
 			}
 		}
 		if _, ok := group[v.CRC32]; !ok {
@@ -140,7 +140,7 @@ func ChooseFrom(input []*ChooseFile, baseurl string) *ChooseFile {
 		differs = append(differs, v[0])
 	}
 	sort.Sort(DiffCRC(differs))
-	return differs[0]
+	return differs[0], nil
 }
 
 func ChooseFromNoCRC(input []*ChooseFile) *ChooseFile {

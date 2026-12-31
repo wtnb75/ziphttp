@@ -223,13 +223,23 @@ func (cmd *ZipCmd) validate(args []string) (err error) {
 func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 	lock := sync.Mutex{}
 	var file_num uint
+	var firstErr error
 	wg := sync.WaitGroup{}
+	setErr := func(e error) {
+		lock.Lock()
+		if firstErr == nil {
+			firstErr = e
+		}
+		lock.Unlock()
+	}
 	cmd.nametable = make(map[string][]*ChooseFile, 0)
 	cmd.zip_to_read = make([]*zip.ReadCloser, 0)
 	for _, dirname := range args {
 		st, err := os.Stat(dirname)
 		if err != nil {
 			slog.Error("stat", "path", dirname, "error", err)
+			setErr(fmt.Errorf("stat %s: %w", dirname, err))
+			continue
 		}
 		if st.IsDir() {
 			// walk dir
@@ -237,7 +247,7 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 				err := filepath.WalkDir(dirname, func(path string, info fs.DirEntry, err1 error) error {
 					if err1 != nil {
 						slog.Error("walk", "path", path, "error", err1)
-						return nil
+						return err1
 					}
 					if info.IsDir() {
 						slog.Debug("isdir", "root", dirname, "path", path)
@@ -259,14 +269,20 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 						archivepath = path
 					}
 					slog.Debug("archivepath", "root", dirname, "path", path, "apath", archivepath)
+					cf, err := NewChooseFileFromDir(dirname, relpath)
+					if err != nil {
+						slog.Error("choose file", "root", dirname, "path", path, "error", err)
+						return err
+					}
 					lock.Lock()
-					nameadd(cmd.nametable, archivepath, NewChooseFileFromDir(dirname, relpath))
+					nameadd(cmd.nametable, archivepath, cf)
 					file_num++
 					lock.Unlock()
 					return nil
 				})
 				if err != nil {
 					slog.Error("walk", "error", err)
+					setErr(err)
 				}
 			})
 		} else if filepath.Ext(dirname) == ".zip" {
@@ -274,6 +290,8 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 			zipfile, err := zip.OpenReader(dirname)
 			if err != nil {
 				slog.Error("zip open", "name", dirname, "error", err)
+				setErr(fmt.Errorf("open zip %s: %w", dirname, err))
+				continue
 			}
 			cmd.zip_to_read = append(cmd.zip_to_read, zipfile)
 			wg.Go(func() {
@@ -296,14 +314,29 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 			// single file
 			filename := filepath.Base(dirname)
 			root := filepath.Dir(dirname)
+			cf, err := NewChooseFileFromDir(root, filename)
+			if err != nil {
+				slog.Error("choose file", "path", dirname, "error", err)
+				setErr(err)
+				continue
+			}
 			lock.Lock()
-			nameadd(cmd.nametable, filename, NewChooseFileFromDir(root, filename))
+			nameadd(cmd.nametable, filename, cf)
 			file_num++
 			lock.Unlock()
 		}
 	}
 	slog.Info("waiting to generate filelist")
 	wg.Wait()
+	if firstErr != nil {
+		for _, f := range cmd.zip_to_read {
+			if err := f.Close(); err != nil {
+				slog.Error("close zip", "error", err)
+			}
+		}
+		cmd.zip_to_read = nil
+		return firstErr
+	}
 	slog.Info("done", "names", len(cmd.nametable), "files", file_num)
 	if cmd.Delete && len(args) != 1 {
 		to_del := make([]string, 0)
@@ -403,6 +436,15 @@ func (cmd *ZipCmd) generate_sitemap(root *SiteMapRoot, zipwr *zip.Writer) error 
 	return nil
 }
 
+// matchesArg reports whether cf was collected from the input argument arg.
+// For a single file input, Root is the parent directory and Name is the file name.
+func matchesArg(cf *ChooseFile, arg string) bool {
+	if cf.Root == arg {
+		return true
+	}
+	return cf.Root == filepath.Dir(arg) && cf.Name == filepath.Base(arg)
+}
+
 func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Writer, jobs chan CompressWork) (err error) {
 	selected := make(map[string]int, 0)
 	var bar *progressbar.ProgressBar
@@ -425,7 +467,7 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 			vv := make([]*ChooseFile, 0)
 			for _, i := range cmd.args {
 				for _, cf := range v {
-					if cf.Root == i {
+					if matchesArg(cf, i) {
 						vv = append(vv, cf)
 						break
 					}
@@ -444,7 +486,14 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 			if err != nil {
 				slog.Error("cannot join url", "baseurl", cmd.BaseURL, "path", k, "error", err)
 			}
-			target = ChooseFrom(v, baseurl)
+			target, err = ChooseFrom(v, baseurl)
+			if err != nil {
+				slog.Error("choose", "name", k, "error", err)
+				return err
+			}
+		}
+		if target == nil {
+			return fmt.Errorf("no candidate for %s", k)
 		}
 		slog.Debug("choose", "name", k, "root", target.Root, "name", target.Name)
 		if _, ok := selected[target.Root]; !ok {
