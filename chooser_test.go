@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 )
@@ -12,16 +13,22 @@ import (
 func TestEmpty(t *testing.T) {
 	t.Parallel()
 	input := []*ChooseFile{}
-	res := ChooseFrom(input, "")
+	res, err := ChooseFrom(input, "")
 	if res != nil {
-		t.Error("empty")
+		t.Error("empty", res)
+	}
+	if err == nil {
+		t.Error("expected error for empty input")
 	}
 }
 
 func TestSingle(t *testing.T) {
 	t.Parallel()
 	input := []*ChooseFile{{Root: "root"}}
-	res := ChooseFrom(input, "")
+	res, err := ChooseFrom(input, "")
+	if err != nil {
+		t.Fatal("ChooseFrom", err)
+	}
 	if res != input[0] {
 		t.Error("single")
 	}
@@ -33,7 +40,10 @@ func TestSameCRC_csize(t *testing.T) {
 		{Root: "root100", Name: "name", CRC32: 123, CompressedSize: 10},
 		{Root: "root101", Name: "name", CRC32: 123, CompressedSize: 20},
 	}
-	res := ChooseFrom(input, "")
+	res, err := ChooseFrom(input, "")
+	if err != nil {
+		t.Fatal("ChooseFrom", err)
+	}
 	if res != input[0] {
 		t.Error("compress size")
 	}
@@ -46,7 +56,10 @@ func TestSameCRC_choose_compressed(t *testing.T) {
 		{Root: "root101", Name: "name", CRC32: 123, CompressedSize: 20, UncompressedSize: 20},
 		{Root: "root102", Name: "name", CRC32: 123, CompressedSize: 30, UncompressedSize: 20},
 	}
-	res := ChooseFrom(input, "")
+	res, err := ChooseFrom(input, "")
+	if err != nil {
+		t.Fatal("ChooseFrom", err)
+	}
 	if res != input[1] {
 		t.Error("compress size")
 	}
@@ -67,7 +80,10 @@ func TestSameCRC_choose_old(t *testing.T) {
 			ModTime: time.Unix(20, 0),
 		},
 	}
-	res := ChooseFrom(input, "")
+	res, err := ChooseFrom(input, "")
+	if err != nil {
+		t.Fatal("ChooseFrom", err)
+	}
 	if res != input[1] {
 		t.Error("compress old")
 	}
@@ -88,7 +104,10 @@ func TestSameCRC_choose_big(t *testing.T) {
 			ModTime: time.Unix(20, 0),
 		},
 	}
-	res := ChooseFrom(input, "")
+	res, err := ChooseFrom(input, "")
+	if err != nil {
+		t.Fatal("ChooseFrom", err)
+	}
 	if res != input[2] {
 		t.Error("compress uncompressed size")
 	}
@@ -110,7 +129,10 @@ func TestDiffCRC_choose_new(t *testing.T) {
 			ModTime: time.Unix(20, 0),
 		},
 	}
-	res := ChooseFrom(input, "")
+	res, err := ChooseFrom(input, "")
+	if err != nil {
+		t.Fatal("ChooseFrom", err)
+	}
 	if res != input[0] {
 		t.Error("compress uncompressed size")
 	}
@@ -220,7 +242,10 @@ func TestChooseFromLast(t *testing.T) {
 		{Root: td, Name: "b.txt"},
 		{Root: td, Name: "c.txt"},
 	}
-	res := ChooseFromLast(input, "")
+	res, err := ChooseFromLast(input, "")
+	if err != nil {
+		t.Fatal("ChooseFromLast", err)
+	}
 	if res != input[0] {
 		t.Error("expected first matching crc", res)
 	}
@@ -246,7 +271,10 @@ func TestChooseFromLastNoMatch(t *testing.T) {
 		{Root: td, Name: "b.txt"},
 		{Root: td, Name: "c.txt"},
 	}
-	res := ChooseFromLast(input, "")
+	res, err := ChooseFromLast(input, "")
+	if err != nil {
+		t.Fatal("ChooseFromLast", err)
+	}
 	if res != input[2] {
 		t.Error("expected last when no crc match", res)
 	}
@@ -263,24 +291,80 @@ func TestChooseFromLastChosenFixCRCError(t *testing.T) {
 		{Root: td, Name: "ok.txt"},
 		{Root: td, Name: "missing.txt"},
 	}
-	res := ChooseFromLast(input, "")
+	res, err := ChooseFromLast(input, "")
+	if err != nil {
+		t.Fatal("ChooseFromLast", err)
+	}
 	if res != input[1] {
 		t.Error("expected chosen(last) on crc error", res)
 	}
 }
 
+func TestChooseFromLastCandidateFixCRCError(t *testing.T) {
+	t.Parallel()
+	td := t.TempDir()
+	if err := os.WriteFile(filepath.Join(td, "ok.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal("write ok", err)
+	}
+	missing := filepath.Join(td, "missing.txt")
+	input := []*ChooseFile{
+		{Root: td, Name: "missing.txt"},
+		{Root: td, Name: "ok.txt"},
+	}
+	res, err := ChooseFromLast(input, "")
+	if err == nil {
+		t.Fatal("expected error when a candidate FixCRC fails")
+	}
+	if res != nil {
+		t.Error("expected nil result", res)
+	}
+	if !strings.Contains(err.Error(), missing) {
+		t.Errorf("error %q does not contain path %q", err, missing)
+	}
+}
+
 func TestChooseFromFixCRCAllFail(t *testing.T) {
 	t.Parallel()
+	rootA := t.TempDir()
+	rootB := t.TempDir()
+	missingA := filepath.Join(rootA, "missing-a.txt")
 	input := []*ChooseFile{
-		{Root: t.TempDir(), Name: "missing-a.txt"},
-		{Root: t.TempDir(), Name: "missing-b.txt"},
+		{Root: rootA, Name: "missing-a.txt"},
+		{Root: rootB, Name: "missing-b.txt"},
 	}
-	defer func() {
-		if r := recover(); r == nil {
-			t.Error("expected panic when all FixCRC fail")
-		}
-	}()
-	_ = ChooseFrom(input, "")
+	res, err := ChooseFrom(input, "")
+	if err == nil {
+		t.Fatal("expected error when all FixCRC fail")
+	}
+	if res != nil {
+		t.Error("expected nil result", res)
+	}
+	if !strings.Contains(err.Error(), missingA) {
+		t.Errorf("error %q does not contain path %q", err, missingA)
+	}
+}
+
+func TestChooseFromFixCRCPartialFail(t *testing.T) {
+	t.Parallel()
+	td := t.TempDir()
+	if err := os.WriteFile(filepath.Join(td, "ok.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal("write ok", err)
+	}
+	missing := filepath.Join(td, "missing.txt")
+	input := []*ChooseFile{
+		{Root: td, Name: "ok.txt"},
+		{Root: td, Name: "missing.txt"},
+	}
+	res, err := ChooseFrom(input, "")
+	if err == nil {
+		t.Fatal("expected error when a FixCRC fails")
+	}
+	if res != nil {
+		t.Error("expected nil result", res)
+	}
+	if !strings.Contains(err.Error(), missing) {
+		t.Errorf("error %q does not contain path %q", err, missing)
+	}
 }
 
 func TestChooseFromNoCRC(t *testing.T) {
