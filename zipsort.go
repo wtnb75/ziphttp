@@ -80,6 +80,11 @@ func (cmd *ZipSort) Execute(args []string) (err error) {
 			for _, pfx := range cmd.StripPrefix {
 				name = strings.TrimPrefix(name, pfx)
 			}
+			name = archiveName(name)
+			if name == "" {
+				slog.Warn("skip entry with empty name", "zip", fname, "name", f.Name)
+				continue
+			}
 			if prev, ok := files[name]; !ok {
 				slog.Debug("new", "zip", fname, "name", f.Name, "archname", name)
 				files[name] = f

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -186,6 +187,61 @@ func ArchiveOffset_Old(archivefile string) (int64, error) {
 	return offs, err
 }
 
+// archiveName normalizes a name used as an archive entry name and warns when
+// the name changes. The result is a slash-separated relative path without "."
+// or ".." elements, or "" when the name resolves to the archive root.
+func archiveName(name string) string {
+	normalized, changed := normalizeArchiveName(name)
+	if changed {
+		slog.Warn("entry name changed", "from", name, "to", normalized)
+	}
+	return normalized
+}
+
+// normalizeArchiveName converts name into a slash-separated relative archive
+// entry name: the OS path separator becomes "/", the leading "/" is removed and
+// ".." elements are resolved. The result is empty when the name resolves to the
+// archive root, for example ".." or "a/..". The second result reports whether
+// the name changed.
+func normalizeArchiveName(name string) (string, bool) {
+	slashed := strings.ReplaceAll(name, `\`, "/")
+	cleaned := strings.TrimPrefix(path.Clean("/"+slashed), "/")
+	return cleaned, cleaned != name
+}
+
+// relURLPath returns target relative to the slash-separated directory dir.
+// Both are URL paths, so "/" is the only separator on every platform. It
+// returns an error when one path is absolute and the other is not.
+func relURLPath(dir string, target string) (string, error) {
+	if path.IsAbs(dir) != path.IsAbs(target) {
+		return "", fmt.Errorf("cannot make %s relative to %s", target, dir)
+	}
+	dirs := splitURLPath(dir)
+	targets := splitURLPath(target)
+	common := 0
+	for common < len(dirs) && common < len(targets) && dirs[common] == targets[common] {
+		common++
+	}
+	parts := make([]string, 0, len(dirs)-common+len(targets)-common)
+	for i := common; i < len(dirs); i++ {
+		parts = append(parts, "..")
+	}
+	parts = append(parts, targets[common:]...)
+	if len(parts) == 0 {
+		return ".", nil
+	}
+	return strings.Join(parts, "/"), nil
+}
+
+// splitURLPath splits a slash-separated URL path into cleaned elements.
+func splitURLPath(p string) []string {
+	cleaned := path.Clean(p)
+	if cleaned == "." || cleaned == "/" {
+		return nil
+	}
+	return strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+}
+
 func fix_link(here string, link string) string {
 	u, err := url.Parse(link)
 	if err != nil {
@@ -204,13 +260,13 @@ func fix_link(here string, link string) string {
 	}
 	new_url := base.ResolveReference(u)
 	if new_url.Scheme == base.Scheme && new_url.Hostname() == base.Hostname() && new_url.Path != "" {
-		relpath, err := filepath.Rel(filepath.Dir(base.Path)+"/", new_url.Path)
+		relpath, err := relURLPath(path.Dir(base.Path)+"/", new_url.Path)
+		if err != nil {
+			slog.Warn("relative link", "error", err, "link", link, "base", base, "new", new_url, "path", new_url.Path)
+			return link
+		}
 		if strings.HasSuffix(new_url.Path, "/") && !strings.HasSuffix(relpath, "/") {
 			relpath += "/"
-		}
-		if err != nil {
-			slog.Warn("filepath.Rel", "error", err, "link", link, "base", base, "new", new_url, "path", new_url.Path)
-			return link
 		}
 		new_url.Host = ""
 		new_url.Scheme = ""

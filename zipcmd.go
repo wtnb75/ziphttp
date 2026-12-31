@@ -265,6 +265,11 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 					} else {
 						archivepath = path
 					}
+					archivepath = archiveName(archivepath)
+					if archivepath == "" {
+						slog.Warn("skip entry with empty name", "path", path)
+						return nil
+					}
 					slog.Debug("archivepath", "root", dirname, "path", path, "apath", archivepath)
 					cf, err := NewChooseFileFromDir(dirname, relpath)
 					if err != nil {
@@ -301,8 +306,13 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 						slog.Debug("exclude-match", "path", fi.Name, "exclude", cmd.Exclude)
 						continue
 					}
+					archivename := archiveName(fi.Name)
+					if archivename == "" {
+						slog.Warn("skip entry with empty name", "zip", dirname, "name", fi.Name)
+						continue
+					}
 					lock.Lock()
-					nameadd(cmd.nametable, fi.Name, NewChooseFileFromZip(dirname, zipfile, fi))
+					nameadd(cmd.nametable, archivename, NewChooseFileFromZip(dirname, zipfile, fi))
 					file_num++
 					lock.Unlock()
 				}
@@ -317,8 +327,13 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 				setErr(err)
 				continue
 			}
+			archivename := archiveName(filename)
+			if archivename == "" {
+				slog.Warn("skip entry with empty name", "path", dirname)
+				continue
+			}
 			lock.Lock()
-			nameadd(cmd.nametable, filename, cf)
+			nameadd(cmd.nametable, archivename, cf)
 			file_num++
 			lock.Unlock()
 		}
