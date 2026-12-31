@@ -7,3 +7,6 @@ cover.out
 report.json
 # Added by goreleaser init:
 dist/
+# solo
+.solo/cache/
+.flow/
