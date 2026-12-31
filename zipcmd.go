@@ -57,62 +57,6 @@ func (cmd *ZipCmd) makewriter(zipfile *zip.Writer) {
 	}
 }
 
-func (cmd *ZipCmd) prepare_output() (*os.File, *zip.Writer, error) {
-	var mode os.FileMode
-	if globalOption.Self {
-		mode = 0o755
-	} else {
-		mode = 0o644
-	}
-	ofp, err := os.OpenFile(string(globalOption.Archive), os.O_RDWR|os.O_CREATE, mode)
-	if err != nil {
-		slog.Error("openOutput", "path", globalOption.Archive, "error", err)
-		return nil, nil, err
-	}
-	err = ofp.Truncate(0)
-	if err != nil {
-		slog.Error("truncate", "path", globalOption.Archive, "error", err)
-		ofp.Close()
-		return nil, nil, err
-	}
-	var written int64
-	if globalOption.Self {
-		cmd_exc, err := os.Executable()
-		if err != nil {
-			slog.Error("cmd", "error", err)
-			ofp.Close()
-			return nil, nil, err
-		}
-		cmd_fp, err := os.Open(cmd_exc)
-		if err != nil {
-			slog.Error("cmd open", "name", cmd_exc, "error", err)
-			ofp.Close()
-			return nil, nil, err
-		}
-		defer func() {
-			if err := cmd_fp.Close(); err != nil {
-				slog.Error("close cmd_fp", "command", cmd_exc, "error", err)
-			}
-		}()
-		written, err = io.Copy(ofp, cmd_fp)
-		if err != nil {
-			slog.Error("cmd copy", "name", cmd_exc, "dest", globalOption.Archive, "error", err, "written", written)
-			ofp.Close()
-			return nil, nil, err
-		}
-		slog.Debug("copy", "written", written)
-		err = ofp.Sync()
-		if err != nil {
-			slog.Error("sync", "name", cmd_exc, "error", err)
-		}
-	}
-	zipfile := zip.NewWriter(ofp)
-	slog.Debug("setoffiset", "written", written)
-	zipfile.SetOffset(written)
-	cmd.makewriter(zipfile)
-	return ofp, zipfile, nil
-}
-
 func nameadd(nametable map[string][]*ChooseFile, name string, file *ChooseFile) {
 	slog.Debug("name add", "name", name, "file", file.Name)
 	if target, ok := nametable[name]; !ok {
@@ -509,6 +453,7 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 		selected[target.Root]++
 		if err := sitemap.AddFile(cmd.SiteMap, "index.html", k, target.ModTime); err != nil {
 			slog.Error("sitemap error", "name", k, "error", err)
+			return err
 		}
 		if cmd.UseAsIs {
 			if err := cmd.copy_asis(misc_writer, k, target); err == nil {
@@ -526,6 +471,7 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 	slog.Info("selected", "result", selected)
 	if err = cmd.generate_sitemap(sitemap, misc_writer); err != nil {
 		slog.Error("sitemap generate", "error", err)
+		return err
 	}
 	return nil
 }
@@ -541,12 +487,21 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 		slog.Error("create nametable", "error", err)
 		return err
 	}
-	defer func() {
+	closeInputs := func() error {
+		var firstErr error
 		for _, f := range cmd.zip_to_read {
 			if err := f.Close(); err != nil {
 				slog.Error("close zip", "error", err)
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
+		cmd.zip_to_read = nil
+		return firstErr
+	}
+	defer func() {
+		_ = closeInputs()
 	}()
 	// boot workers
 	var wgp sync.WaitGroup
@@ -561,9 +516,22 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 	}
 	if err != nil {
 		slog.Error("boot workers", "error", err)
+		if jobs != nil {
+			close(jobs)
+			wgp.Wait()
+		}
 		return err
 	}
+	stopWorkers := sync.OnceFunc(func() {
+		close(jobs)
+		wgp.Wait()
+	})
+	defer stopWorkers()
 	misc_writer, err := cmd.zipios[0].Writer()
+	if err != nil {
+		slog.Error("misc writer", "error", err)
+		return err
+	}
 	// sitemap
 	sitemap := SiteMapRoot{}
 	if err := sitemap.initialize(); err != nil {
@@ -577,9 +545,7 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 	// process nametable
 	perr := cmd.compress_process(&sitemap, misc_writer, jobs)
 	slog.Debug("close jobs")
-	close(jobs)
-	slog.Debug("before wait")
-	wgp.Wait()
+	stopWorkers()
 	if perr != nil {
 		slog.Error("compress failed", "error", perr)
 		return perr
@@ -591,30 +557,13 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 	slog.Debug("close zipio[0]", "zipio[0]", cmd.zipios[0])
 	if err = misc_writer.Close(); err != nil {
 		slog.Error("misc writer close", "error", err)
+		return err
 	}
 	if err = cmd.zipios[0].Close(); err != nil {
 		slog.Error("0-th zipio close", "error", err)
-	}
-	slog.Info("wait done")
-	ofp, zipfile, err := cmd.prepare_output()
-	if ofp != nil {
-		defer func() {
-			if err := ofp.Close(); err != nil {
-				slog.Error("close ofp", "error", err)
-			}
-		}()
-	}
-	if zipfile != nil {
-		defer func() {
-			if err := zipfile.Close(); err != nil {
-				slog.Error("close zipfile", "error", err)
-			}
-		}()
-	}
-	if err != nil {
-		slog.Error("open output", "error", err)
 		return err
 	}
+	slog.Info("wait done")
 	fileinzips := make([]*zip.File, 0)
 	for idx, z := range cmd.zipios {
 		reader, err := z.Reader()
@@ -626,8 +575,36 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 	}
 	cmd.sort_files(fileinzips)
 	slog.Info("all files", "num", len(fileinzips))
+	target := string(globalOption.Archive)
+	out, err := newOutputFile(target, outputMode(target, globalOption.Self))
+	if err != nil {
+		return err
+	}
+	zipfile, err := prepare_output(out, globalOption.Self)
+	if err != nil {
+		slog.Error("prepare output", "path", globalOption.Archive, "error", err)
+		out.Abort()
+		return err
+	}
+	cmd.makewriter(zipfile)
 	if err = ZipPassThru(zipfile, fileinzips); err != nil {
 		slog.Error("ZipPassthru", "error", err)
+		out.Abort()
+		return err
+	}
+	if err = zipfile.Close(); err != nil {
+		slog.Error("close zipfile", "error", err)
+		out.Abort()
+		return err
+	}
+	// Close the input readers before renaming so the rename over an input file
+	// succeeds on platforms that refuse to replace open files (for example Windows).
+	if err = closeInputs(); err != nil {
+		out.Abort()
+		return err
+	}
+	if err = out.Commit(); err != nil {
+		return err
 	}
 	return nil
 }

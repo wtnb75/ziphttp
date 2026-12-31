@@ -3,11 +3,14 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -350,7 +353,8 @@ func TestZipCmdCompressFailureKeepsOutput(t *testing.T) {
 		globalOption = orig_global
 	}()
 	input := corruptZipFile(t, []string{"bad.txt"})
-	output := filepath.Join(t.TempDir(), "output.zip")
+	outdir := t.TempDir()
+	output := filepath.Join(outdir, "output.zip")
 	original := []byte("existing output must stay")
 	if err := os.WriteFile(output, original, 0o644); err != nil {
 		t.Fatal("write output", err)
@@ -367,6 +371,9 @@ func TestZipCmdCompressFailureKeepsOutput(t *testing.T) {
 	if !bytes.Equal(got, original) {
 		t.Error("existing output changed", string(got))
 	}
+	if names := dirNames(t, outdir); len(names) != 1 || names[0] != "output.zip" {
+		t.Errorf("temp file left in output directory: %v", names)
+	}
 }
 
 func TestZipCmdCompressFailureParallelOne(t *testing.T) {
@@ -379,7 +386,8 @@ func TestZipCmdCompressFailureParallelOne(t *testing.T) {
 		names[i] = fmt.Sprintf("file-%02d.txt", i)
 	}
 	input := corruptZipFile(t, names)
-	output := filepath.Join(t.TempDir(), "output.zip")
+	outdir := t.TempDir()
+	output := filepath.Join(outdir, "output.zip")
 	original := []byte("keep this output")
 	if err := os.WriteFile(output, original, 0o644); err != nil {
 		t.Fatal("write output", err)
@@ -404,6 +412,9 @@ func TestZipCmdCompressFailureParallelOne(t *testing.T) {
 	}
 	if !bytes.Equal(got, original) {
 		t.Error("existing output changed", string(got))
+	}
+	if names := dirNames(t, outdir); len(names) != 1 || names[0] != "output.zip" {
+		t.Errorf("temp file left in output directory: %v", names)
 	}
 }
 
@@ -1018,5 +1029,407 @@ func TestZipCmdSelfNoDel(t *testing.T) {
 			t.Error("error", res, "idx", idx)
 		}
 		zipcmd_helper_check(t, outfile, expected)
+	}
+}
+
+func TestZipCmdSitemapFailure(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	globalOption.Self = false
+
+	t.Run("invalid sitemap base url fails execute", func(t *testing.T) {
+		input := t.TempDir()
+		if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o600); err != nil {
+			t.Fatal("write input", err)
+		}
+		outdir := t.TempDir()
+		output := filepath.Join(outdir, "output.zip")
+		original := []byte("EXISTING OUTPUT BYTES")
+		if err := os.WriteFile(output, original, 0o644); err != nil {
+			t.Fatal("write output", err)
+		}
+		globalOption.Archive = flags.Filename(output)
+		cmd := ZipCmd{
+			StripRoot: true,
+			Method:    "deflate",
+			Level:     -1,
+			Parallel:  1,
+			InMemory:  true,
+			SortBy:    "none",
+			SiteMap:   "://invalid",
+		}
+		if err := cmd.Execute([]string{input}); err == nil {
+			t.Fatal("expected an error from the invalid sitemap base url")
+		}
+		got, err := os.ReadFile(output)
+		if err != nil {
+			t.Fatal("read output", err)
+		}
+		if !bytes.Equal(got, original) {
+			t.Error("existing output changed")
+		}
+		if names := dirNames(t, outdir); len(names) != 1 || names[0] != "output.zip" {
+			t.Errorf("temp file left in output directory: %v", names)
+		}
+	})
+
+	t.Run("sitemap write failure is returned", func(t *testing.T) {
+		cmd := ZipCmd{SiteMap: "https://example.com", method: zip.Deflate}
+		var sm SiteMapRoot
+		if err := sm.initialize(); err != nil {
+			t.Fatal("initialize", err)
+		}
+		zw := zip.NewWriter(&failWriter{failAfter: 0})
+		jobs := make(chan CompressWork, 1)
+		if err := cmd.compress_process(&sm, zw, jobs); err == nil {
+			t.Fatal("expected an error when the sitemap cannot be written")
+		}
+	})
+}
+
+func TestZipCmdOutputMode(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	input := t.TempDir()
+	if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	run := func(t *testing.T, self bool) (string, os.FileMode) {
+		t.Helper()
+		outdir := t.TempDir()
+		output := filepath.Join(outdir, "output.zip")
+		globalOption.Self = self
+		globalOption.Archive = flags.Filename(output)
+		cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+		if err := cmd.Execute([]string{input}); err != nil {
+			t.Fatal("execute", err)
+		}
+		st, err := os.Stat(output)
+		if err != nil {
+			t.Fatal("stat", err)
+		}
+		if names := dirNames(t, outdir); len(names) != 1 || names[0] != "output.zip" {
+			t.Errorf("temp file left in output directory: %v", names)
+		}
+		return output, st.Mode().Perm()
+	}
+	t.Run("new output default mode", func(t *testing.T) {
+		_, mode := run(t, false)
+		if mode != 0o644 {
+			t.Errorf("new output mode = %v, want 0644", mode)
+		}
+	})
+	t.Run("new self output is executable", func(t *testing.T) {
+		out, mode := run(t, true)
+		if mode != 0o755 {
+			t.Errorf("self output mode = %v, want 0755", mode)
+		}
+		zr, err := zip.OpenReader(out)
+		if err != nil {
+			t.Fatal("open self output", err)
+		}
+		defer zr.Close()
+		if len(zr.File) == 0 {
+			t.Error("self output has no entries")
+		}
+	})
+	t.Run("existing output mode is preserved", func(t *testing.T) {
+		outdir := t.TempDir()
+		output := filepath.Join(outdir, "output.zip")
+		if err := os.WriteFile(output, []byte("old"), 0o600); err != nil {
+			t.Fatal("write existing output", err)
+		}
+		if err := os.Chmod(output, 0o600); err != nil {
+			t.Fatal("chmod existing output", err)
+		}
+		globalOption.Self = false
+		globalOption.Archive = flags.Filename(output)
+		cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+		if err := cmd.Execute([]string{input}); err != nil {
+			t.Fatal("execute", err)
+		}
+		st, err := os.Stat(output)
+		if err != nil {
+			t.Fatal("stat", err)
+		}
+		if mode := st.Mode().Perm(); mode != 0o600 {
+			t.Errorf("existing output mode = %v, want 0600", mode)
+		}
+		if names := dirNames(t, outdir); len(names) != 1 || names[0] != "output.zip" {
+			t.Errorf("temp file left in output directory: %v", names)
+		}
+	})
+}
+
+func copyTestBinary(t *testing.T, dst string) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal("executable", err)
+	}
+	src, err := os.Open(exe)
+	if err != nil {
+		t.Fatal("open executable", err)
+	}
+	defer src.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	if err != nil {
+		t.Fatal("create copy", err)
+	}
+	if _, err := io.Copy(out, src); err != nil {
+		out.Close()
+		t.Fatal("copy executable", err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal("close copy", err)
+	}
+}
+
+func TestZipCmdSelfOverwriteRunningBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cannot replace a running executable on windows")
+	}
+	dir := t.TempDir()
+	prog := filepath.Join(dir, "ziphttp-self")
+	copyTestBinary(t, prog)
+
+	input := t.TempDir()
+	if err := os.WriteFile(filepath.Join(input, "hello.txt"), []byte("self update"), 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	cmd := exec.Command(prog, "-test.run=^TestZipCmdSelfOverwriteHelper$")
+	cmd.Env = append(os.Environ(),
+		"ZIPHTTP_TEST_SELF_OVERWRITE=1",
+		"ZIPHTTP_TEST_SELF_INPUT="+input,
+	)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("helper process failed: %v\n%s", err, output)
+	}
+	zr, err := zip.OpenReader(prog)
+	if err != nil {
+		t.Fatal("self output is not a zip", err)
+	}
+	defer zr.Close()
+	found := false
+	for _, f := range zr.File {
+		if f.Name == "hello.txt" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("self output does not contain hello.txt: %v", zr.File)
+	}
+	st, err := os.Stat(prog)
+	if err != nil {
+		t.Fatal("stat output", err)
+	}
+	if st.Mode()&0o111 == 0 {
+		t.Errorf("self output should be executable: %v", st.Mode())
+	}
+	if names := dirNames(t, dir); len(names) != 1 || names[0] != "ziphttp-self" {
+		t.Errorf("unexpected files in output directory: %v", names)
+	}
+}
+
+func TestZipCmdSelfOverwriteHelper(t *testing.T) {
+	if os.Getenv("ZIPHTTP_TEST_SELF_OVERWRITE") != "1" {
+		t.Skip("helper for TestZipCmdSelfOverwriteRunningBinary")
+	}
+	input := os.Getenv("ZIPHTTP_TEST_SELF_INPUT")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal("executable", err)
+	}
+	globalOption.Self = true
+	globalOption.Archive = flags.Filename(exe)
+	cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{input}); err != nil {
+		t.Fatalf("self overwrite failed: %v", err)
+	}
+}
+
+func TestZipCmdOutputFailure(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	input := t.TempDir()
+	if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	tests := []struct {
+		name    string
+		fake    *fakeTempFile
+		wantErr error
+	}{
+		{name: "write failure", fake: &fakeTempFile{failAll: true}, wantErr: errFakeWrite},
+		{name: "zip writer close failure", fake: &fakeTempFile{failOn: []byte("PK\x01\x02")}, wantErr: errFakeWrite},
+		{name: "temp file close failure", fake: &fakeTempFile{closeErr: errFakeClose}, wantErr: errFakeClose},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			outdir := t.TempDir()
+			output := filepath.Join(outdir, "output.zip")
+			original := []byte("EXISTING OUTPUT BYTES")
+			if err := os.WriteFile(output, original, 0o644); err != nil {
+				t.Fatal("write output", err)
+			}
+			useFakeOutput(t, tc.fake)
+			globalOption.Self = false
+			globalOption.Archive = flags.Filename(output)
+			cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+			err := cmd.Execute([]string{input})
+			if err == nil {
+				t.Fatal("expected Execute to fail")
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("Execute error = %v, want %v", err, tc.wantErr)
+			}
+			got, err := os.ReadFile(output)
+			if err != nil {
+				t.Fatal("read output", err)
+			}
+			if !bytes.Equal(got, original) {
+				t.Errorf("existing output changed: got %q, want %q", got, original)
+			}
+			if names := dirNames(t, outdir); len(names) != 1 || names[0] != "output.zip" {
+				t.Errorf("temp file left in output directory: %v", names)
+			}
+		})
+	}
+}
+
+func TestZipCmdExecuteSameFile(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	globalOption.Self = false
+	input := t.TempDir()
+	for name, content := range map[string]string{"a.txt": "AAAA", "b.txt": "BBBB"} {
+		if err := os.WriteFile(filepath.Join(input, name), []byte(content), 0o600); err != nil {
+			t.Fatal("write input", err)
+		}
+	}
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "a.zip")
+	globalOption.Archive = flags.Filename(archive)
+	first := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "name"}
+	if err := first.Execute([]string{input}); err != nil {
+		t.Fatal("initial execute", err)
+	}
+	// Recompress the archive into itself: the input zip is also the output.
+	second := ZipCmd{Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "name"}
+	if err := second.Execute([]string{archive}); err != nil {
+		t.Fatal("execute with output equal to input", err)
+	}
+	zr, err := zip.OpenReader(archive)
+	if err != nil {
+		t.Fatal("open output", err)
+	}
+	defer zr.Close()
+	if len(zr.File) != 2 {
+		t.Fatalf("entry count = %d, want 2", len(zr.File))
+	}
+	got := map[string]string{}
+	names := make([]string, 0, len(zr.File))
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal("open entry", f.Name, err)
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatal("read entry", f.Name, err)
+		}
+		names = append(names, f.Name)
+		got[f.Name] = string(data)
+	}
+	if len(names) != 2 || names[0] != "a.txt" || names[1] != "b.txt" {
+		t.Errorf("unexpected entry order: %v", names)
+	}
+	if got["a.txt"] != "AAAA" || got["b.txt"] != "BBBB" {
+		t.Errorf("unexpected contents: %v", got)
+	}
+	if names := dirNames(t, dir); len(names) != 1 || names[0] != "a.zip" {
+		t.Errorf("temp file left in output directory: %v", names)
+	}
+}
+
+func TestZipCmdSymlinkOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks are not always available on windows")
+	}
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	globalOption.Self = false
+	input := t.TempDir()
+	if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	dir := t.TempDir()
+	realPath := filepath.Join(dir, "real.zip")
+	if err := os.WriteFile(realPath, []byte("old"), 0o600); err != nil {
+		t.Fatal("write real", err)
+	}
+	link := filepath.Join(dir, "out.zip")
+	if err := os.Symlink("real.zip", link); err != nil {
+		t.Fatal("symlink", err)
+	}
+	globalOption.Archive = flags.Filename(link)
+	cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{input}); err != nil {
+		t.Fatal("execute", err)
+	}
+	st, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal("lstat link", err)
+	}
+	if st.Mode()&os.ModeSymlink == 0 {
+		t.Error("output symlink was replaced by a regular file")
+	}
+	zr, err := zip.OpenReader(realPath)
+	if err != nil {
+		t.Fatal("open real target", err)
+	}
+	defer zr.Close()
+	if len(zr.File) != 1 || zr.File[0].Name != "a.txt" {
+		t.Errorf("unexpected entries in linked target: %v", zr.File)
+	}
+	if names := dirNames(t, dir); len(names) != 2 {
+		t.Errorf("unexpected files in output directory: %v", names)
+	}
+}
+
+func TestZipCmdCommitFailureLeavesNoTempFile(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	input := t.TempDir()
+	if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	outdir := t.TempDir()
+	target := filepath.Join(outdir, "output.zip")
+	if err := os.Mkdir(target, 0o755); err != nil {
+		t.Fatal("mkdir target", err)
+	}
+	globalOption.Self = false
+	globalOption.Archive = flags.Filename(target)
+	cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{input}); err == nil {
+		t.Fatal("expected Execute to fail when the output cannot be renamed")
+	}
+	if names := dirNames(t, outdir); len(names) != 1 || names[0] != "output.zip" {
+		t.Errorf("temp file left in output directory: %v", names)
 	}
 }
