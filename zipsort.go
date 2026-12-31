@@ -79,12 +79,21 @@ func (cmd *ZipSort) Execute(args []string) (err error) {
 	init_log()
 	files := make(map[string]*zip.File, 0)
 	readers := make([]*zip.ReadCloser, 0, len(args))
-	defer func() {
+	closeReaders := func() error {
+		var firstErr error
 		for _, zf := range readers {
 			if err := zf.Close(); err != nil {
 				slog.Error("close reader", "error", err)
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
+		readers = readers[:0]
+		return firstErr
+	}
+	defer func() {
+		_ = closeReaders()
 	}()
 	for _, fname := range args {
 		zf, err := zip.OpenReader(fname)
@@ -229,6 +238,12 @@ func (cmd *ZipSort) Execute(args []string) (err error) {
 		slog.Error("close zip", "path", globalOption.Archive, "error", cerr)
 		out.Abort()
 		return cerr
+	}
+	// Close the input readers before renaming so the rename over an input file
+	// succeeds on platforms that refuse to replace open files (for example Windows).
+	if err := closeReaders(); err != nil {
+		out.Abort()
+		return err
 	}
 	if err := out.Commit(); err != nil {
 		return err
