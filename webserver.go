@@ -720,25 +720,12 @@ func (h *ZipHandler) initialize(filenames []string, inmemory bool) error {
 				slog.Error("archiveoffset", "file", filename, "error", err)
 				return err
 			}
-			fp, err := os.Open(filename)
+			buf, err := readArchiveBytes(filename, offs)
 			if err != nil {
-				slog.Error("open file to memory", "file", filename, "error", err)
 				return err
 			}
-			if _, err = fp.Seek(offs, io.SeekStart); err != nil {
-				slog.Error("seek", "file", filename, "error", err)
-				fp.Close()
-				return err
-			}
-			buf, err := io.ReadAll(fp)
-			if err != nil {
-				slog.Error("read file to memory", "file", filename, "error", err)
-				fp.Close()
-				return err
-			}
-			fp.Close()
 			bufs = append(bufs, buf)
-			slog.Debug("memory size", "file", filenames, "size", len(buf))
+			slog.Debug("memory size", "file", filename, "size", len(buf))
 		}
 		if err := h.initialize_memory(bufs); err != nil {
 			slog.Error("initialize failed", "err", err)
@@ -751,6 +738,29 @@ func (h *ZipHandler) initialize(filenames []string, inmemory bool) error {
 		}
 	}
 	return nil
+}
+
+// readArchiveBytes reads the file from offset to the end, so a ZIP appended to
+// leading data such as an executable keeps only the archive part in memory.
+func readArchiveBytes(filename string, offset int64) ([]byte, error) {
+	fp, err := os.Open(filename)
+	if err != nil {
+		slog.Error("open file to memory", "file", filename, "error", err)
+		return nil, err
+	}
+	defer fp.Close()
+	if offset != 0 {
+		if _, err := fp.Seek(offset, io.SeekStart); err != nil {
+			slog.Error("seek", "file", filename, "offset", offset, "error", err)
+			return nil, err
+		}
+	}
+	buf, err := io.ReadAll(fp)
+	if err != nil {
+		slog.Error("read file to memory", "file", filename, "error", err)
+		return nil, err
+	}
+	return buf, nil
 }
 
 func do_listen(listen string) (net.Listener, error) {
