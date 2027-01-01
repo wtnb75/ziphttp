@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -978,5 +979,66 @@ func TestZipSortExecute(t *testing.T) {
 		if st.Size() == 0 {
 			t.Error("empty output", idx, tc.name)
 		}
+	}
+}
+
+func TestZipSortRejectsEnvArchiveOutput(t *testing.T) {
+	inzip := filepath.Join(t.TempDir(), "in.zip")
+	writeSortTestZip(t, inzip, []zipSortTestEntry{
+		{name: "a.txt", content: "AAAA", mod: time.Unix(100, 0)},
+	})
+	envdir := t.TempDir()
+	envzip := filepath.Join(envdir, "served.zip")
+	writeSortTestZip(t, envzip, []zipSortTestEntry{
+		{name: "old.txt", content: "OLD", mod: time.Unix(100, 0)},
+	})
+	before, err := os.ReadFile(envzip)
+	if err != nil {
+		t.Fatal("read env archive", err)
+	}
+	t.Setenv("ZIPHTTP_ARCHIVE", envzip)
+	_, stderr := runcmd_test(t, []string{"ziphttp", "zipsort", inzip}, 1)
+	if !strings.Contains(stderr, "ZIPHTTP_ARCHIVE") {
+		t.Errorf("stderr does not mention ZIPHTTP_ARCHIVE: %s", stderr)
+	}
+	after, err := os.ReadFile(envzip)
+	if err != nil {
+		t.Fatal("read env archive after", err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Error("ZIPHTTP_ARCHIVE archive was modified")
+	}
+	if names := dirNames(t, envdir); len(names) != 1 || names[0] != "served.zip" {
+		t.Errorf("files left in env archive directory: %v", names)
+	}
+}
+
+func TestZipSortExplicitArchiveOverridesEnv(t *testing.T) {
+	inzip := filepath.Join(t.TempDir(), "in.zip")
+	writeSortTestZip(t, inzip, []zipSortTestEntry{
+		{name: "a.txt", content: "AAAA", mod: time.Unix(100, 0)},
+	})
+	envdir := t.TempDir()
+	envzip := filepath.Join(envdir, "served.zip")
+	writeSortTestZip(t, envzip, []zipSortTestEntry{
+		{name: "old.txt", content: "OLD", mod: time.Unix(100, 0)},
+	})
+	before, err := os.ReadFile(envzip)
+	if err != nil {
+		t.Fatal("read env archive", err)
+	}
+	t.Setenv("ZIPHTTP_ARCHIVE", envzip)
+	outzip := filepath.Join(t.TempDir(), "out.zip")
+	runcmd_test(t, []string{"ziphttp", "zipsort", "-f", outzip, inzip}, 0)
+	got := readZipNamesInOrder(t, outzip)
+	if len(got) != 1 || got[0] != "a.txt" {
+		t.Errorf("output entries = %v, want [a.txt]", got)
+	}
+	after, err := os.ReadFile(envzip)
+	if err != nil {
+		t.Fatal("read env archive after", err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Error("ZIPHTTP_ARCHIVE archive was modified")
 	}
 }

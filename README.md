@@ -63,6 +63,14 @@ from docker
     - disable it with `--no-support-gz` (`--support-gz` is kept for compatibility)
     - `ziphttp webserver -f your-zip.zip -l :8888 --no-support-gz`
 
+## Shared option meanings
+
+Some options mean different things depending on the command:
+
+- `-f` / `--archive` (and `ZIPHTTP_ARCHIVE`) is the input archive for `webserver`, `ziplist` and `zip2gzip`, and the output archive for `zip` and `zipsort`. `zip` and `zipsort` refuse an output name that comes only from `ZIPHTTP_ARCHIVE` (for example one set up for `webserver`) and require an explicit `-f`.
+- `--self` uses the running executable as the input archive for `webserver`, `ziplist` and `zip2gzip`. For `zip` and `zipsort`, it prepends the executable to the output to make a self-extracting zip.
+- `--in-memory` loads the archive into memory for `webserver`. For `zip`, it builds the output in memory instead of temporary files.
+
 # CookBook
 
 ## hugo

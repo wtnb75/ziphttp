@@ -593,3 +593,15 @@ func createRawMethodZip(path string, method uint16, name string, raw []byte) err
 	}
 	return zw.Close()
 }
+
+func TestZiptoGzipEnvArchiveInput(t *testing.T) {
+	fname := filepath.Join(t.TempDir(), "env.zip")
+	writeSortTestZip(t, fname, []zipSortTestEntry{
+		{name: "a.txt", content: "AAAA", mod: time.Unix(100, 0)},
+	})
+	t.Setenv("ZIPHTTP_ARCHIVE", fname)
+	stdout, _ := runcmd_test(t, []string{"ziphttp", "zip2gzip", "--all", "--tar", "-"}, 0)
+	if !strings.Contains(stdout, "a.txt") {
+		t.Error("env archive entry not extracted", stdout)
+	}
+}

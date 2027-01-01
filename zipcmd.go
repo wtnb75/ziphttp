@@ -32,7 +32,7 @@ type ZipCmd struct {
 	Last      bool     `long:"choose-last" description:"choose first of same as last"`
 	SortBy    string   `long:"sort-by" choice:"none" choice:"name" choice:"time" choice:"usize" choice:"csize"`
 	Reverse   bool     `short:"r" long:"reverse" description:"reversed order"`
-	InMemory  bool     `long:"in-memory" description:"do not use /tmp"`
+	InMemory  bool     `long:"in-memory" description:"build output in memory instead of temp files"`
 	Progress  bool     `long:"progress" description:"show progress bar"`
 	SkipStore bool     `long:"skip-store" description:"skip file if stored method"`
 
@@ -495,6 +495,10 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 
 func (cmd *ZipCmd) Execute(args []string) (err error) {
 	init_log()
+	if err = checkOutputArchive(); err != nil {
+		slog.Error("output archive", "error", err)
+		return err
+	}
 	cmd.args = args
 	if err = cmd.validate(args); err != nil {
 		return err
