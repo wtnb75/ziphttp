@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"hash/crc32"
@@ -563,12 +564,12 @@ func TestHeaderInjection(t *testing.T) {
 func TestGzipSuffixRequest(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
-		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
+		indexname:   "index.html",
+		supportgzip: true,
+		methodmap:   make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
-		t.Error("initialize", err)
-		return
+		t.Fatal("initialize", err)
 	}
 	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/4kb.txt.gz", bytes.NewBuffer([]byte{}))
 	got := httptest.NewRecorder()
@@ -579,11 +580,212 @@ func TestGzipSuffixRequest(t *testing.T) {
 	if ctype := got.Result().Header.Get("Content-Type"); ctype != "application/gzip" {
 		t.Error("content-type", ctype)
 	}
-	if etag := got.Result().Header.Get("ETag"); !strings.HasSuffix(etag, "_gz") {
-		t.Error("etag", etag)
+	if got.Result().Header.Get("Content-Encoding") == "gzip" {
+		t.Error("unexpected content-encoding", got.Result().Header.Get("Content-Encoding"))
 	}
-	if got.Body.Len() == 0 {
-		t.Error("empty body")
+	gzr, err := gzip.NewReader(bytes.NewReader(got.Body.Bytes()))
+	if err != nil {
+		t.Fatal("gzip.NewReader", err)
+	}
+	defer gzr.Close()
+	body, err := io.ReadAll(gzr)
+	if err != nil {
+		t.Fatal("read gzip body", err)
+	}
+	if len(body) != 4096 {
+		t.Error("decompressed length", len(body))
+	}
+}
+
+func TestGzipSuffixDisabled(t *testing.T) {
+	t.Parallel()
+	hdl := ZipHandler{
+		indexname: "index.html",
+		methodmap: make(map[string]map[uint16]int),
+	}
+	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/4kb.txt.gz", bytes.NewBuffer([]byte{}))
+	got := httptest.NewRecorder()
+	hdl.ServeHTTP(got, req)
+	if got.Code != http.StatusNotFound {
+		t.Error("status", got.Code)
+	}
+}
+
+func makeGzipSuffixZip(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range []struct {
+		name string
+		body string
+	}{
+		{"data.txt", strings.Repeat("plain entry ", 64)},
+		{"data.txt.gz", "real gzip entry content"},
+	} {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: e.name, Method: zip.Deflate})
+		if err != nil {
+			t.Fatal("CreateHeader", err)
+		}
+		if _, err := w.Write([]byte(e.body)); err != nil {
+			t.Fatal("Write", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("Close", err)
+	}
+	return buf.Bytes()
+}
+
+func TestGzipSuffixRealEntryPreferred(t *testing.T) {
+	t.Parallel()
+	hdl := ZipHandler{
+		indexname:   "index.html",
+		supportgzip: true,
+		methodmap:   make(map[string]map[uint16]int),
+	}
+	if err := hdl.initialize_memory([][]byte{makeGzipSuffixZip(t)}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/data.txt.gz", bytes.NewBuffer([]byte{}))
+	req.Header.Add("Accept-Encoding", "identity")
+	got := httptest.NewRecorder()
+	hdl.ServeHTTP(got, req)
+	if got.Code != http.StatusOK {
+		t.Fatal("status", got.Code)
+	}
+	if body := got.Body.String(); body != "real gzip entry content" {
+		t.Error("body", body)
+	}
+	if bytes.HasPrefix(got.Body.Bytes(), []byte{0x1f, 0x8b}) {
+		t.Error("body is synthesized gzip")
+	}
+}
+
+func TestGzipSuffixConditional(t *testing.T) {
+	t.Parallel()
+	hdl := ZipHandler{
+		indexname:   "index.html",
+		supportgzip: true,
+		methodmap:   make(map[string]map[uint16]int),
+	}
+	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/4kb.txt.gz", bytes.NewBuffer([]byte{}))
+	got := httptest.NewRecorder()
+	hdl.ServeHTTP(got, req)
+	if got.Code != http.StatusOK {
+		t.Fatal("status", got.Code)
+	}
+	etag := got.Result().Header.Get("ETag")
+	if !strings.HasPrefix(etag, `W/"`) || !strings.HasSuffix(etag, `"`) {
+		t.Fatalf("etag is not a quoted weak etag: %q", etag)
+	}
+	lastmod := got.Result().Header.Get("Last-Modified")
+	if lastmod == "" {
+		t.Fatal("missing Last-Modified")
+	}
+
+	tdata := []struct {
+		name   string
+		header string
+		value  string
+	}{
+		{"if-none-match", "If-None-Match", etag},
+		{"if-modified-since", "If-Modified-Since", lastmod},
+	}
+	for _, tt := range tdata {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/4kb.txt.gz", bytes.NewBuffer([]byte{}))
+			req.Header.Set(tt.header, tt.value)
+			got := httptest.NewRecorder()
+			hdl.ServeHTTP(got, req)
+			if got.Code != http.StatusNotModified {
+				t.Error("status", got.Code)
+			}
+			if got.Body.Len() != 0 {
+				t.Error("unexpected body", got.Body.String())
+			}
+		})
+	}
+}
+
+func TestGzipSuffixContentLengthAndHeaders(t *testing.T) {
+	t.Parallel()
+	hdl := ZipHandler{
+		indexname:   "index.html",
+		supportgzip: true,
+		methodmap:   make(map[string]map[uint16]int),
+		headers:     map[string]string{"X-Test": "ok"},
+	}
+	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/4kb.txt.gz", bytes.NewBuffer([]byte{}))
+	got := httptest.NewRecorder()
+	hdl.ServeHTTP(got, req)
+	if got.Code != http.StatusOK {
+		t.Fatal("status", got.Code)
+	}
+	if cl := got.Result().Header.Get("Content-Length"); cl != strconv.Itoa(got.Body.Len()) {
+		t.Error("content-length", cl, "body", got.Body.Len())
+	}
+	if hdr := got.Result().Header.Get("X-Test"); hdr != "ok" {
+		t.Error("X-Test", hdr)
+	}
+}
+
+func TestHandleGzNotApplicableAndMissingIndex(t *testing.T) {
+	t.Parallel()
+	h := ZipHandler{
+		supportgzip: true,
+		methodmap: map[string]map[uint16]int{
+			"only-store.txt": {zip.Store: 0},
+			"bad":            {zip.Deflate: 99},
+		},
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/x", bytes.NewBuffer([]byte{}))
+	status := http.StatusOK
+	if h.handle_gz(httptest.NewRecorder(), req, "plain.txt", &status) {
+		t.Error("plain.txt must not be handled")
+	}
+	if h.handle_gz(httptest.NewRecorder(), req, "only-store.txt.gz", &status) {
+		t.Error("store entry must not be handled")
+	}
+	w := httptest.NewRecorder()
+	if !h.handle_gz(w, req, "bad.gz", &status) {
+		t.Error("bad.gz must be handled")
+	}
+	if status != http.StatusInternalServerError {
+		t.Error("status", status)
+	}
+}
+
+func TestWebServerGzipSupportFlag(t *testing.T) {
+	t.Parallel()
+	tdata := []struct {
+		name        string
+		args        []string
+		wantsupport bool
+	}{
+		{"default", nil, true},
+		{"support-gz", []string{"--support-gz"}, true},
+		{"no-support-gz", []string{"--no-support-gz"}, false},
+	}
+	for _, tt := range tdata {
+		t.Run(tt.name, func(t *testing.T) {
+			var cmd WebServer
+			p := flags.NewParser(&cmd, flags.Default)
+			if _, err := p.ParseArgs(tt.args); err != nil {
+				t.Fatal("ParseArgs", err)
+			}
+			if got := cmd.gzipSupport(); got != tt.wantsupport {
+				t.Error("gzipSupport", got)
+			}
+		})
 	}
 }
 
