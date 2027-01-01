@@ -663,6 +663,60 @@ func TestZipCmdDel(t *testing.T) {
 	}
 }
 
+func TestZipCmdSortByTimeOrder(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	dir := t.TempDir()
+	entries := []struct {
+		name    string
+		content string
+		mod     time.Time
+	}{
+		{name: "old.txt", content: "old", mod: time.Unix(100, 0)},
+		{name: "mid.txt", content: "mid", mod: time.Unix(200, 0)},
+		{name: "new.txt", content: "new", mod: time.Unix(300, 0)},
+	}
+	for _, e := range entries {
+		path := filepath.Join(dir, e.name)
+		if err := os.WriteFile(path, []byte(e.content), 0o600); err != nil {
+			t.Fatal("write input", err)
+		}
+		if err := os.Chtimes(path, e.mod, e.mod); err != nil {
+			t.Fatal("chtimes", err)
+		}
+	}
+	tests := []struct {
+		name    string
+		reverse bool
+		want    []string
+	}{
+		{name: "time default oldest first", reverse: false, want: []string{"old.txt", "mid.txt", "new.txt"}},
+		{name: "time reverse newest first", reverse: true, want: []string{"new.txt", "mid.txt", "old.txt"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "output.zip")
+			globalOption.Archive = flags.Filename(output)
+			cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "time", Reverse: tc.reverse}
+			if err := cmd.Execute([]string{dir}); err != nil {
+				t.Fatal("execute", err)
+			}
+			got := readZipNamesInOrder(t, output)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Errorf("order mismatch at %d: got %v, want %v", i, got, tc.want)
+					break
+				}
+			}
+		})
+	}
+}
+
 func TestZipCmdSortFiles(t *testing.T) {
 	t.Parallel()
 	makeInput := func() []*zip.File {
@@ -698,10 +752,62 @@ func TestZipCmdSortFiles(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			files := makeInput()
-			cmd := ZipCmd{SortBy: tc.sortBy, Reverse: tc.reverse}
-			cmd.sort_files(files)
+			sortEntries(files, tc.sortBy, tc.reverse, func(f *zip.File) entrySortKey {
+				return entrySortKey{name: f.Name, modified: f.Modified, usize: f.UncompressedSize64, csize: f.CompressedSize64}
+			})
 			if got := getNames(files); got != tc.expected {
 				t.Error("order", tc.name, got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestZipCmdNoInputKeepsOutput(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+
+	indir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(indir, "in.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	tests := []struct {
+		name string
+		args []string
+		cmd  ZipCmd
+	}{
+		{
+			name: "no arguments",
+			cmd:  ZipCmd{Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"},
+		},
+		{
+			name: "all entries excluded",
+			args: []string{indir},
+			cmd:  ZipCmd{Exclude: []string{"in.txt"}, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			outdir := t.TempDir()
+			output := filepath.Join(outdir, "output.zip")
+			original := []byte("existing output")
+			if err := os.WriteFile(output, original, 0o644); err != nil {
+				t.Fatal("write output", err)
+			}
+			globalOption.Archive = flags.Filename(output)
+			if err := tc.cmd.Execute(tc.args); err == nil {
+				t.Error("expected an error")
+			}
+			got, err := os.ReadFile(output)
+			if err != nil {
+				t.Fatal("read output", err)
+			}
+			if !bytes.Equal(got, original) {
+				t.Errorf("existing output changed: got %q, want %q", got, original)
+			}
+			if names := dirNames(t, outdir); len(names) != 1 || names[0] != "output.zip" {
+				t.Errorf("temp file left in output directory: %v", names)
 			}
 		})
 	}

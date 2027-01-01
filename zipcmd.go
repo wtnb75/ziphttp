@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"sync"
 
 	"github.com/schollz/progressbar/v3"
@@ -125,53 +124,6 @@ func (cmd *ZipCmd) copy_compress_job(jobs chan<- CompressWork, name string, inpu
 	}
 	jobs <- cw
 	return nil
-}
-
-func (cmd *ZipCmd) sort_files(files []*zip.File) {
-	switch cmd.SortBy {
-	case "name":
-		if cmd.Reverse {
-			sort.Slice(files, func(i, j int) bool {
-				return files[i].Name > files[j].Name
-			})
-		} else {
-			sort.Slice(files, func(i, j int) bool {
-				return files[i].Name < files[j].Name
-			})
-		}
-	case "time":
-		if cmd.Reverse {
-			sort.Slice(files, func(i, j int) bool {
-				return files[i].Modified.After(files[j].Modified)
-			})
-		} else {
-			sort.Slice(files, func(i, j int) bool {
-				return files[i].Modified.Before(files[j].Modified)
-			})
-		}
-	case "usize":
-		if cmd.Reverse {
-			sort.Slice(files, func(i, j int) bool {
-				return files[i].UncompressedSize64 > files[j].UncompressedSize64
-			})
-		} else {
-			sort.Slice(files, func(i, j int) bool {
-				return files[i].UncompressedSize64 < files[j].UncompressedSize64
-			})
-		}
-	case "csize":
-		if cmd.Reverse {
-			sort.Slice(files, func(i, j int) bool {
-				return files[i].CompressedSize64 > files[j].CompressedSize64
-			})
-		} else {
-			sort.Slice(files, func(i, j int) bool {
-				return files[i].CompressedSize64 < files[j].CompressedSize64
-			})
-		}
-	default: // "none"
-		slog.Info("no sort")
-	}
 }
 
 // validCompressLevel reports whether level is accepted for the method.
@@ -568,6 +520,11 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 	defer func() {
 		_ = closeInputs()
 	}()
+	if len(cmd.nametable) == 0 {
+		err = fmt.Errorf("no input entries")
+		slog.Error("no input entries")
+		return err
+	}
 	// boot workers
 	var wgp sync.WaitGroup
 	cerr := &compressError{}
@@ -638,7 +595,9 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 		}
 		fileinzips = append(fileinzips, reader.File...)
 	}
-	cmd.sort_files(fileinzips)
+	sortEntries(fileinzips, cmd.SortBy, cmd.Reverse, func(f *zip.File) entrySortKey {
+		return entrySortKey{name: f.Name, modified: f.Modified, usize: f.UncompressedSize64, csize: f.CompressedSize64}
+	})
 	slog.Info("all files", "num", len(fileinzips))
 	target := string(globalOption.Archive)
 	out, err := newOutputFile(target, outputMode(target, globalOption.Self))

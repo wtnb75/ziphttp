@@ -55,7 +55,7 @@ func realMain() int {
 		{Name: "ziplist", Short: "list zip names", Long: "list zip names", Data: &ZipList{}},
 		{Name: "zip2gzip", Short: "extract from zip", Long: "extract files from zip without decompress", Data: &ZiptoGzip{}},
 		{Name: "testlink", Short: "test link rewrite", Long: "test rewrite link to relative", Data: &LinkCommand{}},
-		{Name: "zipsort", Short: "sort zip", Long: "sort zip by name", Data: &ZipSort{}},
+		{Name: "zipsort", Short: "merge and sort zip", Long: "merge zip files, remove duplicate entries, and sort them", Data: &ZipSort{}},
 		{Name: "zip", Short: "create zip", Long: "create new archive from dir/file/zip", Data: &ZipCmd{}},
 		{Name: "install-skill", Short: "install skill", Long: "install ziphttp skill to user environment", Data: &InstallSkillCmd{}},
 		{Name: "version", Short: "show version", Long: "show version and exit", Data: &VersionCmd{}},

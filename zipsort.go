@@ -2,9 +2,9 @@ package main
 
 import (
 	"archive/zip"
+	"fmt"
 	"io"
 	"log/slog"
-	"sort"
 	"strings"
 )
 
@@ -15,36 +15,13 @@ type ZipSort struct {
 	Reverse     bool     `short:"r" long:"reverse" description:"reversed order"`
 }
 
-func compare_file(a, b *zip.File) bool {
-	if a.CRC32 == b.CRC32 {
-		if a.CompressedSize64 < b.CompressedSize64 {
-			// a: smaller
-			return false
-		} else if a.CompressedSize64 > b.CompressedSize64 {
-			// b: smaller
-			return true
-		}
-		if a.Modified.After(b.Modified) {
-			// b: older
-			return true
-		}
-		return false
-	}
-	if a.Modified.After(b.Modified) {
-		// a: newer
-		return false
-	}
-	if a.Modified.Equal(b.Modified) && a.UncompressedSize64 > b.UncompressedSize64 {
-		// a: smaller
-		return false
-	}
-	// b: later
-	return true
-}
-
 func (cmd *ZipSort) Execute(args []string) (err error) {
 	init_log()
-	files := make(map[string]*zip.File, 0)
+	if len(args) == 0 {
+		slog.Error("no input files")
+		return fmt.Errorf("no input files")
+	}
+	files := make(map[string][]*ChooseFile)
 	readers := make([]*zip.ReadCloser, 0, len(args))
 	closeReaders := func() error {
 		var firstErr error
@@ -85,80 +62,34 @@ func (cmd *ZipSort) Execute(args []string) (err error) {
 				slog.Warn("skip entry with empty name", "zip", fname, "name", f.Name)
 				continue
 			}
-			if prev, ok := files[name]; !ok {
-				slog.Debug("new", "zip", fname, "name", f.Name, "archname", name)
-				files[name] = f
-			} else {
-				if compare_file(prev, f) {
-					// f
-					slog.Info("update", "zip", fname, "name", f.Name, "arcname", name)
-					files[name] = f
-				} else {
-					// prev
-					slog.Info("ignore", "zip", fname, "name", f.Name, "arcname", name)
-				}
-			}
+			slog.Debug("add", "zip", fname, "name", f.Name, "archname", name)
+			files[name] = append(files[name], NewChooseFileFromZip(fname, zf, f))
 		}
 	}
-	slog.Info("read files", "num", len(files))
+	if len(files) == 0 {
+		slog.Error("no input entries")
+		return fmt.Errorf("no input entries")
+	}
+	selected := make(map[string]*ChooseFile, len(files))
+	for name, v := range files {
+		chosen, err := ChooseFrom(v, "")
+		if err != nil {
+			slog.Error("choose", "name", name, "error", err)
+			return err
+		}
+		slog.Info("choose", "arcname", name, "zip", chosen.Root, "name", chosen.Name)
+		selected[name] = chosen
+	}
+	slog.Info("read files", "num", len(selected))
 	// map to array
-	names := make([]string, 0)
-	for k := range files {
+	names := make([]string, 0, len(selected))
+	for k := range selected {
 		names = append(names, k)
 	}
-	// sort by name
-	switch cmd.SortBy {
-	case "name":
-		if cmd.Reverse {
-			sort.Sort(sort.Reverse(sort.StringSlice(names)))
-		} else {
-			sort.Strings(names)
-		}
-	case "time":
-		if cmd.Reverse {
-			sort.Slice(names, func(i, j int) bool {
-				a := files[names[i]]
-				b := files[names[j]]
-				return a.Modified.Before(b.Modified)
-			})
-		} else {
-			sort.Slice(names, func(i, j int) bool {
-				a := files[names[i]]
-				b := files[names[j]]
-				return a.Modified.After(b.Modified)
-			})
-		}
-	case "usize":
-		if cmd.Reverse {
-			sort.Slice(names, func(i, j int) bool {
-				a := files[names[i]]
-				b := files[names[j]]
-				return a.UncompressedSize64 > b.UncompressedSize64
-			})
-		} else {
-			sort.Slice(names, func(i, j int) bool {
-				a := files[names[i]]
-				b := files[names[j]]
-				return a.UncompressedSize64 < b.UncompressedSize64
-			})
-		}
-	case "csize":
-		if cmd.Reverse {
-			sort.Slice(names, func(i, j int) bool {
-				a := files[names[i]]
-				b := files[names[j]]
-				return a.CompressedSize64 > b.CompressedSize64
-			})
-		} else {
-			sort.Slice(names, func(i, j int) bool {
-				a := files[names[i]]
-				b := files[names[j]]
-				return a.CompressedSize64 < b.CompressedSize64
-			})
-		}
-	default: // "none"
-		slog.Info("no sort")
-	}
+	sortEntries(names, cmd.SortBy, cmd.Reverse, func(n string) entrySortKey {
+		cf := selected[n]
+		return entrySortKey{name: n, modified: cf.ModTime, usize: cf.UncompressedSize, csize: cf.CompressedSize}
+	})
 	// output to zipfile
 	out, err := newOutputFile(string(globalOption.Archive), outputMode(string(globalOption.Archive), globalOption.Self))
 	if err != nil {
@@ -172,14 +103,15 @@ func (cmd *ZipSort) Execute(args []string) (err error) {
 	}
 	werr := func() error {
 		for _, name := range names {
-			rd, err := files[name].OpenRaw()
+			cf := selected[name]
+			rd, err := cf.OpenRaw()
 			if err != nil {
-				slog.Error("OpenRaw", "name", files[name].Name, "arcname", name, "error", err)
+				slog.Error("OpenRaw", "name", cf.Name, "arcname", name, "error", err)
 				return err
 			}
-			filehead := *files[name]
+			filehead := cf.Header()
 			filehead.Name = name
-			wr, err := zipfile.CreateRaw(&filehead.FileHeader)
+			wr, err := zipfile.CreateRaw(&filehead)
 			if err != nil {
 				slog.Error("CreateRaw", "arcname", name, "error", err)
 				return err
