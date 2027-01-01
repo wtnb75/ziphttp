@@ -62,6 +62,18 @@ from docker
     - `ziphttp webserver -f your-zip.zip -l :8888`
     - disable it with `--no-support-gz` (`--support-gz` is kept for compatibility)
     - `ziphttp webserver -f your-zip.zip -l :8888 --no-support-gz`
+- add custom response headers (`-H` can be given more than once)
+    - `ziphttp webserver -f your-zip.zip -l :8888 -H "X-Frame-Options: DENY"`
+- redirect `/dir` to `/dir/` when `dir/index.html` exists
+    - `ziphttp webserver -f your-zip.zip -l :8888 --directory-redirect`
+- list entries in a zip file (method prefix, name, compressed size, uncompressed size, comment; `S` store, `D` deflate, `B` brotli, `Z` zstd, `/` directory)
+    - `ziphttp ziplist -f your-zip.zip`
+- extract compressed entries from a zip file without recompression
+    - `ziphttp zip2gzip -f your-zip.zip` writes `<name>.gz` for deflate entries into the current directory; `-a` adds other entries, `-t out.tar` writes one tar, `-t -` writes it to stdout
+- rewrite HTML links relative to a base URL (`--url` is required; the result is printed to stdout)
+    - `ziphttp testlink --url http://example.com/base/page.html page.html`
+- install the ziphttp skill file to `~/.copilot/skills/ziphttp/SKILL.md` (`--dest-base`, `--name`, `--force`)
+    - `ziphttp install-skill`
 
 ## Shared option meanings
 
@@ -94,7 +106,7 @@ as docker:
 ```Dockerfile
 FROM alpine:3 AS build
 RUN apk add hugo
-ADD https://github.com/wtnb75/ziphttp/releases/download/v0.0.1/ziphttp_Linux_x86_64 /ziphttp
+ADD https://github.com/wtnb75/ziphttp/releases/latest/download/ziphttp_Linux_x86_64 /ziphttp
 RUN chmod 755 /ziphttp
 COPY . /app
 RUN cd /app && hugo --minify && /ziphttp zip --self -f /hugo.run -s public/
