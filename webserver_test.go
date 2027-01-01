@@ -789,6 +789,72 @@ func TestWebServerGzipSupportFlag(t *testing.T) {
 	}
 }
 
+func TestWebServerGzipSupportFlagBehavior(t *testing.T) {
+	archive := prepare_testzip(t)
+	tdata := []struct {
+		name       string
+		args       []string
+		wantStatus int
+	}{
+		{"default", nil, http.StatusOK},
+		{"support-gz", []string{"--support-gz"}, http.StatusOK},
+		{"no-support-gz", []string{"--no-support-gz"}, http.StatusNotFound},
+	}
+	for _, tt := range tdata {
+		t.Run(tt.name, func(t *testing.T) {
+			setWebServerArchive(t, archive)
+			sigs := injectSignals(t)
+			var cmd WebServer
+			p := flags.NewParser(&cmd, flags.Default)
+			if _, err := p.ParseArgs(tt.args); err != nil {
+				t.Fatal("ParseArgs", err)
+			}
+			addr, done := startWebServer(t, &cmd)
+			t.Cleanup(func() {
+				sigs <- syscall.SIGTERM
+				select {
+				case err := <-done:
+					if err != nil {
+						t.Errorf("Execute error: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Error("Execute did not return after SIGTERM")
+				}
+			})
+
+			resp, err := http.Get("http://" + addr + "/4kb.txt.gz")
+			if err != nil {
+				t.Fatalf("GET 4kb.txt.gz: %v", err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err != nil {
+				t.Fatal("read body", err)
+			}
+			if resp.StatusCode != tt.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tt.wantStatus)
+			}
+			if tt.wantStatus != http.StatusOK {
+				return
+			}
+			gzr, err := gzip.NewReader(bytes.NewReader(body))
+			if err != nil {
+				t.Fatal("gzip.NewReader", err)
+			}
+			decompressed, err := io.ReadAll(gzr)
+			if closeErr := gzr.Close(); err == nil {
+				err = closeErr
+			}
+			if err != nil {
+				t.Fatal("read gzip body", err)
+			}
+			if len(decompressed) != 4096 {
+				t.Error("decompressed length", len(decompressed))
+			}
+		})
+	}
+}
+
 func TestNotModifiedByETag(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
