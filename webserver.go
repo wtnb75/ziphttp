@@ -101,12 +101,46 @@ func NewZipFileFile(name string) (*ZipFileFile, error) {
 type zipSnapshot struct {
 	zipfiles  []ZipFile
 	methodmap map[string]map[uint16]int
+	repmap    map[string]uint16
 	refs      atomic.Int64
+}
+
+// decompressOrder lists the methods zip.File.Open can decode, in the fixed
+// order used to choose a representative entry for a URL.
+var decompressOrder = [...]uint16{zip.Store, zip.Deflate, Brotli, Zstd}
+
+// pickRepresentative returns the method of the representative entry for a URL.
+// Decodable methods come first in decompressOrder so that decompressing a
+// response never picks an entry that cannot be opened; the remaining methods
+// follow in ascending method order so that the choice stays deterministic.
+func pickRepresentative(filemap map[uint16]int) (uint16, bool) {
+	for _, method := range decompressOrder {
+		if _, ok := filemap[method]; ok {
+			return method, true
+		}
+	}
+	var (
+		best  uint16
+		found bool
+	)
+	for method := range filemap {
+		if !found || method < best {
+			best = method
+			found = true
+		}
+	}
+	return best, found
 }
 
 // newZipSnapshot returns a snapshot holding the handler's reference.
 func newZipSnapshot(zipfiles []ZipFile, methodmap map[string]map[uint16]int) *zipSnapshot {
-	s := &zipSnapshot{zipfiles: zipfiles, methodmap: methodmap}
+	repmap := make(map[string]uint16, len(methodmap))
+	for fname, filemap := range methodmap {
+		if method, ok := pickRepresentative(filemap); ok {
+			repmap[fname] = method
+		}
+	}
+	s := &zipSnapshot{zipfiles: zipfiles, methodmap: methodmap, repmap: repmap}
 	s.refs.Store(1)
 	return s
 }
@@ -413,11 +447,11 @@ func (h *ZipHandler) handle_gz(w http.ResponseWriter, r *http.Request, snap *zip
 }
 
 func (h *ZipHandler) handle_normal(w http.ResponseWriter, r *http.Request, snap *zipSnapshot, filemap map[uint16]int, fname string, statuscode *int) error {
-	var mtd uint16
-	for mtd = range filemap {
-		break
+	method, ok := snap.repmap[fname]
+	if !ok {
+		return fmt.Errorf("not found")
 	}
-	fi, err := h.handle_pre(w, r, snap, filemap, mtd, "", 0, statuscode)
+	fi, err := h.handle_pre(w, r, snap, filemap, method, "", 0, statuscode)
 	if err != nil {
 		return err
 	}
@@ -615,48 +649,8 @@ func (h *ZipHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.send_raw(w, r, snap, encodings, filebyenc, fname, &statuscode) {
 		return
 	}
-	// fallback
-	var idx = -1
-	for _, v := range filebyenc {
-		idx = v
-		break
-	}
-	if idx == -1 {
-		slog.Error("no encoding", "name", fname, "num", len(filebyenc), "map", filebyenc)
-		statuscode = http.StatusInternalServerError
-		w.WriteHeader(statuscode)
-		fmt.Fprint(w, "internal server error")
-		return
-	}
-	fi := snap.getidx(idx)
-	if fi == nil {
-		slog.Error("cannot find", "idx", idx)
-		return
-	}
-	if fi.Flags&0x1 == 1 {
-		// encrypted
-		slog.Warn("encrypted", "name", fname, "flag", fi.Flags)
-	}
-	ctype := make_contenttype(fi.Comment)
-	if ctype == "" {
-		ctype = make_contentbyext(fname)
-	}
-	if ctype != "" {
-		w.Header().Set("Content-Type", ctype)
-	}
-	for k, v := range h.headers {
-		w.Header().Set(k, v)
-	}
-	addVary(w.Header(), varyAcceptEncoding)
-	etag := makeETag(fi)
-	if conditional(r, etag, fi) {
-		statuscode = http.StatusNotModified
-		w.Header().Add("ETag", etag)
-		w.Header().Add("Last-Modified", fi.Modified.Format(http.TimeFormat))
-		w.WriteHeader(statuscode)
-		return
-	}
-	if err := h.handle_normal(w, r, snap, filebyenc, fname, &statuscode); err != nil {
+	// fallback: serve the representative entry decompressed
+	if err := h.handle_normal(w, r, snap, filebyenc, fname, &statuscode); err != nil && !errors.Is(err, ErrNotModified) {
 		slog.Error("handle normal", "fname", fname, "statuscode", statuscode, "error", err)
 	}
 }
@@ -665,6 +659,7 @@ func (h *ZipHandler) init2(inputs []ZipFile) {
 	methodmap := make(map[string]map[uint16]int, 0)
 	var cur = 0
 	count := make(map[uint16]int, 0)
+	refcrc := make(map[string]uint32)
 	for _, input := range inputs {
 		for i := 0; i < input.Files(); i++ {
 			fi := input.File(i)
@@ -678,8 +673,15 @@ func (h *ZipHandler) init2(inputs []ZipFile) {
 				slog.Debug("isdir", "name", fi.Name)
 				continue
 			}
-			if _, ok := count[fi.Method]; !ok {
-				count[fi.Method] = 0
+			// The first archive that contains a name is authoritative: an
+			// entry whose CRC32 differs is not used. The map lookup's ok flag
+			// distinguishes an unset reference from a real CRC32 of 0.
+			ref, seen := refcrc[fi.Name]
+			if !seen {
+				refcrc[fi.Name] = fi.CRC32
+			} else if fi.CRC32 != ref {
+				slog.Warn("crc mismatch", "name", fi.Name, "method", fi.Method, "crc32", fi.CRC32, "expected", ref)
+				continue
 			}
 			count[fi.Method]++
 			if _, ok := methodmap[fi.Name]; !ok {
@@ -692,30 +694,6 @@ func (h *ZipHandler) init2(inputs []ZipFile) {
 			}
 		}
 		cur += input.Files()
-	}
-	// integrity check
-	for fname, bymethod := range methodmap {
-		var crc32 uint32 = 0
-		for method, idx := range bymethod {
-			fi := func(idx int, inputs []ZipFile) *zip.File {
-				for _, zf := range inputs {
-					if idx < zf.Files() {
-						return zf.File(idx)
-					}
-					idx -= zf.Files()
-				}
-				return nil
-			}(idx, inputs)
-			if fi == nil {
-				slog.Error("not found", "name", fname, "idx", idx)
-				continue
-			}
-			if crc32 == 0 {
-				crc32 = fi.CRC32
-			} else if crc32 != fi.CRC32 {
-				slog.Warn("crc mismatch", "name", fname, "other32", crc32, "method", method, "crc32", fi.CRC32)
-			}
-		}
 	}
 	slog.Info("by method", "count", count)
 	snap := newZipSnapshot(inputs, methodmap)
