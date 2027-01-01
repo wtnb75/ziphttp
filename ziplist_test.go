@@ -2,8 +2,10 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestZipList(t *testing.T) {
@@ -22,5 +24,17 @@ func TestZipListError(t *testing.T) {
 	_, stderr := runcmd_test(t, []string{"ziphttp", "ziplist", "-f", "not-found.zip"}, 1)
 	if !strings.Contains(stderr, "no such file or directory") {
 		t.Error("not found")
+	}
+}
+
+func TestZipListEnvArchiveInput(t *testing.T) {
+	fname := filepath.Join(t.TempDir(), "env.zip")
+	writeSortTestZip(t, fname, []zipSortTestEntry{
+		{name: "a.txt", content: "hello", mod: time.Unix(100, 0)},
+	})
+	t.Setenv("ZIPHTTP_ARCHIVE", fname)
+	stdout, _ := runcmd_test(t, []string{"ziphttp", "ziplist"}, 0)
+	if !strings.Contains(stdout, "a.txt") {
+		t.Error("env archive entry not listed", stdout)
 	}
 }

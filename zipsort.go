@@ -17,6 +17,10 @@ type ZipSort struct {
 
 func (cmd *ZipSort) Execute(args []string) (err error) {
 	init_log()
+	if err = checkOutputArchive(); err != nil {
+		slog.Error("output archive", "error", err)
+		return err
+	}
 	if len(args) == 0 {
 		slog.Error("no input files")
 		return fmt.Errorf("no input files")

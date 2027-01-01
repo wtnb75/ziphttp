@@ -1912,3 +1912,65 @@ func TestZipCmdNormalizesParentRelativeInputDirNames(t *testing.T) {
 		t.Errorf("got %v, want one entry ending in site/assets/a.txt", got)
 	}
 }
+
+func TestZipCmdRejectsEnvArchiveOutput(t *testing.T) {
+	input := t.TempDir()
+	if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal("write input", err)
+	}
+	envdir := t.TempDir()
+	envzip := filepath.Join(envdir, "served.zip")
+	writeSortTestZip(t, envzip, []zipSortTestEntry{
+		{name: "old.txt", content: "OLD", mod: time.Unix(100, 0)},
+	})
+	before, err := os.ReadFile(envzip)
+	if err != nil {
+		t.Fatal("read env archive", err)
+	}
+	t.Setenv("ZIPHTTP_ARCHIVE", envzip)
+	_, stderr := runcmd_test(t, []string{"ziphttp", "zip", "-s", input}, 1)
+	if !strings.Contains(stderr, "ZIPHTTP_ARCHIVE") {
+		t.Errorf("stderr does not mention ZIPHTTP_ARCHIVE: %s", stderr)
+	}
+	after, err := os.ReadFile(envzip)
+	if err != nil {
+		t.Fatal("read env archive after", err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Error("ZIPHTTP_ARCHIVE archive was modified")
+	}
+	if names := dirNames(t, envdir); len(names) != 1 || names[0] != "served.zip" {
+		t.Errorf("files left in env archive directory: %v", names)
+	}
+}
+
+func TestZipCmdExplicitArchiveOverridesEnv(t *testing.T) {
+	input := t.TempDir()
+	if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal("write input", err)
+	}
+	envdir := t.TempDir()
+	envzip := filepath.Join(envdir, "served.zip")
+	writeSortTestZip(t, envzip, []zipSortTestEntry{
+		{name: "old.txt", content: "OLD", mod: time.Unix(100, 0)},
+	})
+	before, err := os.ReadFile(envzip)
+	if err != nil {
+		t.Fatal("read env archive", err)
+	}
+	t.Setenv("ZIPHTTP_ARCHIVE", envzip)
+	outdir := t.TempDir()
+	outzip := filepath.Join(outdir, "out.zip")
+	runcmd_test(t, []string{"ziphttp", "zip", "-f", outzip, "-s", input}, 0)
+	got := readZipNamesInOrder(t, outzip)
+	if len(got) != 1 || got[0] != "a.txt" {
+		t.Errorf("output entries = %v, want [a.txt]", got)
+	}
+	after, err := os.ReadFile(envzip)
+	if err != nil {
+		t.Fatal("read env archive after", err)
+	}
+	if !bytes.Equal(after, before) {
+		t.Error("ZIPHTTP_ARCHIVE archive was modified")
+	}
+}

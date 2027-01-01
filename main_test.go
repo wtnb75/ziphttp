@@ -106,6 +106,56 @@ func TestWebServerHelp(t *testing.T) {
 	}
 }
 
+func TestHelpOptionMeanings(t *testing.T) {
+	cases := []struct {
+		name  string
+		args  []string
+		wants []string
+	}{
+		{
+			name: "root",
+			args: []string{"ziphttp", "--help"},
+			wants: []string{
+				"archive file (input: webserver, ziplist, zip2gzip; output: zip, zipsort)",
+				"use executable zip (input: webserver, ziplist, zip2gzip; prepended to output: zip, zipsort)",
+			},
+		},
+		{
+			name: "zip",
+			args: []string{"ziphttp", "zip", "--help"},
+			wants: []string{
+				"archive file (input: webserver, ziplist, zip2gzip; output: zip, zipsort)",
+				"build output in memory instead of temp files",
+			},
+		},
+		{
+			name: "zipsort",
+			args: []string{"ziphttp", "zipsort", "--help"},
+			wants: []string{
+				"archive file (input: webserver, ziplist, zip2gzip; output: zip, zipsort)",
+			},
+		},
+		{
+			name: "webserver",
+			args: []string{"ziphttp", "webserver", "--help"},
+			wants: []string{
+				"load zip to memory",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, _ := runcmd_test(t, tc.args, 0)
+			norm := strings.Join(strings.Fields(stdout), " ")
+			for _, want := range tc.wants {
+				if !strings.Contains(norm, want) {
+					t.Errorf("help does not contain %q: %s", want, norm)
+				}
+			}
+		})
+	}
+}
+
 func TestNoCommand(t *testing.T) {
 	stdout, stderr := runcmd_test(t, []string{"ziphttp"}, 1)
 	if stdout != "" {

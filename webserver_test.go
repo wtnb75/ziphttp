@@ -2815,3 +2815,12 @@ func TestReloadReturnsWhileClientIsBlocked(t *testing.T) {
 		t.Error("blocked response body differs from the old archive content")
 	}
 }
+
+func TestWebServerEnvArchiveInput(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing-env.zip")
+	t.Setenv("ZIPHTTP_ARCHIVE", missing)
+	_, stderr := runcmd_test(t, []string{"ziphttp", "webserver", "--listen", "127.0.0.1:0"}, 1)
+	if !strings.Contains(stderr, missing) {
+		t.Errorf("webserver did not open ZIPHTTP_ARCHIVE path %q: %s", missing, stderr)
+	}
+}

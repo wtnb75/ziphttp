@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 
@@ -12,8 +13,23 @@ var globalOption struct {
 	Verbose bool           `short:"v" long:"verbose" description:"show verbose logs"`
 	Quiet   bool           `short:"q" long:"quiet" description:"suppress logs"`
 	JsonLog bool           `long:"json-log" description:"use json format for logging"`
-	Archive flags.Filename `short:"f" long:"archive" description:"archive file" env:"ZIPHTTP_ARCHIVE"`
-	Self    bool           `long:"self" description:"use executable zip" env:"ZIPHTTP_SELF"`
+	Archive flags.Filename `short:"f" long:"archive" description:"archive file (input: webserver, ziplist, zip2gzip; output: zip, zipsort)" env:"ZIPHTTP_ARCHIVE"`
+	Self    bool           `long:"self" description:"use executable zip (input: webserver, ziplist, zip2gzip; prepended to output: zip, zipsort)" env:"ZIPHTTP_SELF"`
+}
+
+// archiveOption is the -f/--archive option of the parser run in progress. It
+// lets commands tell an explicit -f from a value taken from ZIPHTTP_ARCHIVE.
+var archiveOption *flags.Option
+
+// checkOutputArchive rejects an output archive that comes only from
+// ZIPHTTP_ARCHIVE. zip and zipsort write to -f, so an archive name inherited
+// from the environment (for example one set up for webserver) must be given
+// explicitly with -f instead.
+func checkOutputArchive() error {
+	if archiveOption == nil || !archiveOption.IsSetDefault() || globalOption.Archive == "" {
+		return nil
+	}
+	return fmt.Errorf("refusing to write output to ZIPHTTP_ARCHIVE (%s): specify the output with -f", globalOption.Archive)
 }
 
 func archiveFilename() string {
@@ -68,6 +84,10 @@ func realMain() int {
 			return -1
 		}
 	}
+	archiveOption = parser.FindOptionByLongName("archive")
+	defer func() {
+		archiveOption = nil
+	}()
 	if _, err := parser.Parse(); err != nil {
 		var ferr *flags.Error
 		if errors.As(err, &ferr) {
