@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -2822,5 +2824,118 @@ func TestWebServerEnvArchiveInput(t *testing.T) {
 	_, stderr := runcmd_test(t, []string{"ziphttp", "webserver", "--listen", "127.0.0.1:0"}, 1)
 	if !strings.Contains(stderr, missing) {
 		t.Errorf("webserver did not open ZIPHTTP_ARCHIVE path %q: %s", missing, stderr)
+	}
+}
+
+func TestServeHTTP_DisallowedMethods(t *testing.T) {
+	t.Parallel()
+	tdata := []struct {
+		name string
+		path string
+		h    *ZipHandler
+	}{
+		{
+			name: "normal",
+			path: "/512b.txt",
+			h:    &ZipHandler{indexname: "index.html"},
+		},
+		{
+			name: "redirect",
+			path: "/dir",
+			h: &ZipHandler{
+				indexname:   "index.html",
+				dirredirect: true,
+				snap: newZipSnapshot(nil, map[string]map[uint16]int{
+					"dir/index.html": {zip.Store: 0},
+				}),
+			},
+		},
+		{
+			name: "gzip",
+			path: "/4kb.txt.gz",
+			h:    &ZipHandler{indexname: "index.html", supportgzip: true},
+		},
+	}
+	for _, tt := range tdata {
+		if tt.h.snap == nil {
+			if err := tt.h.initialize_memory([][]byte{testzip}); err != nil {
+				t.Fatalf("%s: initialize: %v", tt.name, err)
+			}
+		}
+		for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodOptions} {
+			t.Run(tt.name+"/"+method, func(t *testing.T) {
+				req := httptest.NewRequest(method, "http://dummy.url.com"+tt.path, nil)
+				got := httptest.NewRecorder()
+				tt.h.ServeHTTP(got, req)
+				if got.Code != http.StatusMethodNotAllowed {
+					t.Errorf("status = %d, want %d", got.Code, http.StatusMethodNotAllowed)
+				}
+				if allow := got.Result().Header.Get("Allow"); allow != "GET, HEAD" {
+					t.Errorf("Allow = %q, want %q", allow, "GET, HEAD")
+				}
+				if got.Body.Len() != 0 {
+					t.Errorf("body = %q, want empty", got.Body.String())
+				}
+			})
+		}
+	}
+}
+
+func TestServeHTTP_AccessLogDisallowedMethod(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	hdl := ZipHandler{
+		indexname: "index.html",
+		accesslog: slog.New(slog.NewJSONHandler(&buf, nil)),
+	}
+	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://dummy.url.com/512b.txt", nil)
+	got := httptest.NewRecorder()
+	hdl.ServeHTTP(got, req)
+
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &entry); err != nil {
+		t.Fatalf("log line is not JSON: %v: %q", err, buf.String())
+	}
+	if status, ok := entry["status"].(float64); !ok || status != float64(http.StatusMethodNotAllowed) {
+		t.Errorf("logged status = %v, want %d", entry["status"], http.StatusMethodNotAllowed)
+	}
+	if entry["method"] != http.MethodPost {
+		t.Errorf("logged method = %v, want %s", entry["method"], http.MethodPost)
+	}
+	if entry["path"] != "/512b.txt" {
+		t.Errorf("logged path = %v, want /512b.txt", entry["path"])
+	}
+}
+
+func TestServeHTTP_GetHeadUnchanged(t *testing.T) {
+	t.Parallel()
+	hdl := ZipHandler{indexname: "index.html", supportgzip: true}
+	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
+		t.Fatalf("initialize: %v", err)
+	}
+	for _, path := range []string{"/512b.txt", "/4kb.txt.gz"} {
+		header := map[string]string{}
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			req := httptest.NewRequest(method, "http://dummy.url.com"+path, nil)
+			got := httptest.NewRecorder()
+			hdl.ServeHTTP(got, req)
+			if got.Code != http.StatusOK {
+				t.Fatalf("%s %s: status = %d, want %d", method, path, got.Code, http.StatusOK)
+			}
+			if allow := got.Result().Header.Get("Allow"); allow != "" {
+				t.Errorf("%s %s: Allow = %q, want empty", method, path, allow)
+			}
+			for _, key := range []string{"ETag", "Content-Type", "Content-Encoding", "Content-Length"} {
+				val := got.Result().Header.Get(key)
+				if method == http.MethodGet {
+					header[key] = val
+				} else if val != header[key] {
+					t.Errorf("HEAD %s: %s = %q, GET had %q", path, key, val, header[key])
+				}
+			}
+		}
 	}
 }

@@ -624,6 +624,12 @@ func (h *ZipHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.StatusText(statuscode), headers...)
 		}()
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		statuscode = http.StatusMethodNotAllowed
+		w.Header().Set("Allow", "GET, HEAD")
+		w.WriteHeader(statuscode)
+		return
+	}
 	snap := h.acquireSnapshot()
 	defer snap.release()
 	fname := h.filename(r)
