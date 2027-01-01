@@ -118,6 +118,43 @@ ENTRYPOINT ["/hugo.run"]
 CMD ["webserver", "--self"]
 ```
 
+## site search with pagefind
+
+[Pagefind](https://pagefind.app/) builds a full-text search index at site build time and searches in the browser. No server-side API is needed, so the generated index is served by ziphttp like any other static file.
+
+- build static site to public/
+    - `hugo --minify`
+- create the search index in public/pagefind/
+    - `npx pagefind --site public`
+- archive static site to single .zip
+    - `ziphttp zip -f hugo.zip -s public/`
+- serve static site -> http://localhost:3000/
+    - `ziphttp webserver -f hugo.zip`
+- add a search box to the page (in hugo, put it in a partial used by your layout)
+    ```html
+    <link rel="stylesheet" href="/pagefind/pagefind-ui.css">
+    <div id="search"></div>
+    <script src="/pagefind/pagefind-ui.js"></script>
+    <script>
+      window.addEventListener("DOMContentLoaded", () => {
+        new PagefindUI({ element: "#search" });
+      });
+    </script>
+    ```
+- Pagefind indexes each page with the language of its `<html lang="...">` attribute, so Japanese and English pages in one site share a single index and both can be searched.
+
+Limitations and workaround:
+
+- Pagefind does not support typo tolerance: a misspelled word does not match.
+- Pagefind treats full-width and half-width characters as different characters, so `ＡＢＣ` does not match `ABC`.
+- Normalize the search term to NFKC with the `processTerm` option so that full-width input matches half-width text in the index.
+    ```js
+    new PagefindUI({
+      element: "#search",
+      processTerm: (term) => term.normalize("NFKC"),
+    });
+    ```
+
 ## docker compose + traefik
 
 ```yaml
