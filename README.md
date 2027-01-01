@@ -45,6 +45,8 @@ from docker
     - `ziphttp webserver -f your-zip.zip -l :8888`
 - optimize zip with zopfli compression
     - `ziphttp zip -f new-zip.zip [directory or file or .zip]...`
+- merge zip files, remove duplicate entries and sort them (`--sort-by time` is oldest first, `--reverse` flips the order)
+    - `ziphttp zipsort -f merged.zip a.zip b.zip --sort-by name`
 - make single executable binary contains zip and the server
     - `ziphttp zip -f newserver --self [directory or file or .zip]...`
 - boot the binary

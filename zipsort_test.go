@@ -60,47 +60,6 @@ func readZipNamesInOrder(t *testing.T, path string) []string {
 	return names
 }
 
-func TestCompareFile(t *testing.T) {
-	t.Parallel()
-	t.Run("prefer smaller compressed when crc same", func(t *testing.T) {
-		a := &zip.File{FileHeader: zip.FileHeader{CRC32: 1, CompressedSize64: 10}}
-		b := &zip.File{FileHeader: zip.FileHeader{CRC32: 1, CompressedSize64: 20}}
-		if compare_file(a, b) {
-			t.Error("a should be preferred")
-		}
-	})
-	t.Run("prefer newer when crc different", func(t *testing.T) {
-		a := &zip.File{FileHeader: zip.FileHeader{CRC32: 1, Modified: time.Unix(20, 0)}}
-		b := &zip.File{FileHeader: zip.FileHeader{CRC32: 2, Modified: time.Unix(10, 0)}}
-		if compare_file(a, b) {
-			t.Error("a is newer and should be preferred")
-		}
-	})
-	t.Run("prefer larger when timestamp same", func(t *testing.T) {
-		m := time.Unix(10, 0)
-		a := &zip.File{FileHeader: zip.FileHeader{CRC32: 1, Modified: m, UncompressedSize64: 200}}
-		b := &zip.File{FileHeader: zip.FileHeader{CRC32: 2, Modified: m, UncompressedSize64: 100}}
-		if compare_file(a, b) {
-			t.Error("a is larger and should be preferred")
-		}
-	})
-	t.Run("same crc and same csize prefers older", func(t *testing.T) {
-		a := &zip.File{FileHeader: zip.FileHeader{CRC32: 1, CompressedSize64: 10, Modified: time.Unix(20, 0)}}
-		b := &zip.File{FileHeader: zip.FileHeader{CRC32: 1, CompressedSize64: 10, Modified: time.Unix(10, 0)}}
-		if !compare_file(a, b) {
-			t.Error("b is older and should be preferred")
-		}
-	})
-	t.Run("same crc and same csize same time keeps first", func(t *testing.T) {
-		m := time.Unix(10, 0)
-		a := &zip.File{FileHeader: zip.FileHeader{CRC32: 1, CompressedSize64: 10, Modified: m}}
-		b := &zip.File{FileHeader: zip.FileHeader{CRC32: 1, CompressedSize64: 10, Modified: m}}
-		if compare_file(a, b) {
-			t.Error("first should be kept")
-		}
-	})
-}
-
 func TestPrepareOutput(t *testing.T) {
 	t.Parallel()
 	t.Run("normal", func(t *testing.T) {
@@ -329,8 +288,8 @@ func TestZipSortExecuteOrder(t *testing.T) {
 	}{
 		{name: "name asc", cmd: ZipSort{SortBy: "name"}, expected: []string{"a.txt", "b.txt", "c.txt"}},
 		{name: "name desc", cmd: ZipSort{SortBy: "name", Reverse: true}, expected: []string{"c.txt", "b.txt", "a.txt"}},
-		{name: "time newest first (default)", cmd: ZipSort{SortBy: "time"}, expected: []string{"a.txt", "b.txt", "c.txt"}},
-		{name: "time oldest first (reverse)", cmd: ZipSort{SortBy: "time", Reverse: true}, expected: []string{"c.txt", "b.txt", "a.txt"}},
+		{name: "time oldest first (default)", cmd: ZipSort{SortBy: "time"}, expected: []string{"c.txt", "b.txt", "a.txt"}},
+		{name: "time newest first (reverse)", cmd: ZipSort{SortBy: "time", Reverse: true}, expected: []string{"a.txt", "b.txt", "c.txt"}},
 		{name: "usize smallest first (default)", cmd: ZipSort{SortBy: "usize"}, expected: []string{"b.txt", "a.txt", "c.txt"}},
 		{name: "usize largest first (reverse)", cmd: ZipSort{SortBy: "usize", Reverse: true}, expected: []string{"c.txt", "a.txt", "b.txt"}},
 		{name: "csize smallest first (default)", cmd: ZipSort{SortBy: "csize"}, expected: []string{"b.txt", "a.txt", "c.txt"}},
@@ -432,9 +391,9 @@ func TestZipSortExecuteMergeAcrossZips(t *testing.T) {
 	zipA := filepath.Join(t.TempDir(), "a.zip")
 	zipB := filepath.Join(t.TempDir(), "b.zip")
 	// same-crc.txt: identical content (same CRC) in both inputs, but A is
-	// older - compare_file must keep the older duplicate on a CRC match.
+	// older - ChooseFrom keeps the older duplicate on a CRC match.
 	// diff-crc.txt: different content (different CRC), B is newer -
-	// compare_file must keep the newer duplicate when CRCs differ.
+	// ChooseFrom keeps the newer duplicate when CRCs differ.
 	writeSortTestZip(t, zipA, []zipSortTestEntry{
 		{name: "same-crc.txt", content: "identical", mod: time.Unix(100, 0)},
 		{name: "diff-crc.txt", content: "alpha", mod: time.Unix(50, 0)},
@@ -480,6 +439,105 @@ func TestZipSortExecuteMergeAcrossZips(t *testing.T) {
 		default:
 			t.Errorf("unexpected entry %s", f.Name)
 		}
+	}
+}
+
+func TestZipSortExecuteSameDuplicatesAsZip(t *testing.T) {
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	defer func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	}()
+	globalOption.Self = false
+
+	inzip := filepath.Join(t.TempDir(), "in.zip")
+	writeSortTestZip(t, inzip, []zipSortTestEntry{
+		{name: "same.txt", content: "AAAA", mod: time.Unix(100, 0)},
+		{name: "same.txt", content: "BBBB", mod: time.Unix(200, 0)},
+		{name: "same.txt", content: "AAAA", mod: time.Unix(300, 0)},
+	})
+
+	pick := func(t *testing.T, outzip string) (string, time.Time) {
+		t.Helper()
+		contents := readZipContents(t, outzip)
+		if len(contents) != 1 {
+			t.Fatalf("expected 1 entry, got %v", contents)
+		}
+		zr, err := zip.OpenReader(outzip)
+		if err != nil {
+			t.Fatal("open output", err)
+		}
+		defer zr.Close()
+		return contents["same.txt"], zr.File[0].Modified
+	}
+
+	sortOut := filepath.Join(t.TempDir(), "sort.zip")
+	globalOption.Archive = flags.Filename(sortOut)
+	if err := (&ZipSort{SortBy: "name"}).Execute([]string{inzip}); err != nil {
+		t.Fatal("zipsort execute", err)
+	}
+	zipOut := filepath.Join(t.TempDir(), "zip.zip")
+	globalOption.Archive = flags.Filename(zipOut)
+	cmd := ZipCmd{Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "name"}
+	if err := cmd.Execute([]string{inzip}); err != nil {
+		t.Fatal("zip execute", err)
+	}
+
+	sortContent, sortMod := pick(t, sortOut)
+	zipContent, zipMod := pick(t, zipOut)
+	if sortContent != zipContent || !sortMod.Equal(zipMod) {
+		t.Errorf("different duplicates: zipsort=(%q, %v) zip=(%q, %v)", sortContent, sortMod, zipContent, zipMod)
+	}
+	if zipContent != "BBBB" || !zipMod.Equal(time.Unix(200, 0)) {
+		t.Errorf("expected content %q at %v, got %q at %v", "BBBB", time.Unix(200, 0), zipContent, zipMod)
+	}
+}
+
+func TestZipSortExecuteNoInputKeepsOutput(t *testing.T) {
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	defer func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	}()
+	globalOption.Self = false
+
+	inzip := filepath.Join(t.TempDir(), "in.zip")
+	writeSortTestZip(t, inzip, []zipSortTestEntry{
+		{name: "a.txt", content: "AAAA", mod: time.Unix(100, 0)},
+	})
+	tests := []struct {
+		name string
+		args []string
+		cmd  ZipSort
+	}{
+		{name: "no arguments", cmd: ZipSort{SortBy: "name"}},
+		{name: "all entries excluded", args: []string{inzip}, cmd: ZipSort{SortBy: "name", Exclude: []string{"a.txt"}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			outdir := t.TempDir()
+			outzip := filepath.Join(outdir, "out.zip")
+			original := []byte("EXISTING OUTPUT BYTES")
+			if err := os.WriteFile(outzip, original, 0o644); err != nil {
+				t.Fatal("write existing output", err)
+			}
+			globalOption.Archive = flags.Filename(outzip)
+			if err := tc.cmd.Execute(tc.args); err == nil {
+				t.Error("expected an error")
+			}
+			got, err := os.ReadFile(outzip)
+			if err != nil {
+				t.Fatal("read output", err)
+			}
+			if !bytes.Equal(got, original) {
+				t.Errorf("existing output changed: got %q, want %q", got, original)
+			}
+			if names := dirNames(t, outdir); len(names) != 1 || names[0] != "out.zip" {
+				t.Errorf("temp file left in output directory: %v", names)
+			}
+		})
 	}
 }
 
