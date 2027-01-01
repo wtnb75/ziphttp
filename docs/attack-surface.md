@@ -5,7 +5,7 @@ ziphttp(ZIP アーカイブを HTTP で配信するサーバと、その ZIP を
 ## 入口
 
 - **HTTP リクエスト** (`webserver.go` の `ZipHandler.ServeHTTP`)
-  - URL パス(配信ファイルの特定、ディレクトリリダイレクトの `Location`、`--support-gz` の有無に関係なく効く `.gz` 分岐)
+  - URL パス(配信ファイルの特定、ディレクトリリダイレクトの `Location`、既定で有効で `--no-support-gz` で無効にできる `.gz` 分岐)
   - `Accept-Encoding`、`If-None-Match`、`If-Modified-Since`
   - アクセスログに出るヘッダー(`X-Forwarded-*`、`Forwarded`、`User-Agent`、`Referer`、`Range` など)
 - **配信・変換の対象 ZIP** (`webserver`、`ziplist`、`zip2gzip`、`zipsort`、`zip`)

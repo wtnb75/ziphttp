@@ -56,6 +56,10 @@ from docker
     - `kill -HUP <pid>`
 - autoreload (detect zip file changed -> reload)
     - `ziphttp webserver -f your-zip.zip --autoreload`
+- serve `*.gz` URL (`x.gz` sends deflate entry `x` as gzip; enabled by default, a real `x.gz` entry is preferred)
+    - `ziphttp webserver -f your-zip.zip -l :8888`
+    - disable it with `--no-support-gz` (`--support-gz` is kept for compatibility)
+    - `ziphttp webserver -f your-zip.zip -l :8888 --no-support-gz`
 
 # CookBook
 

@@ -98,6 +98,7 @@ type ZipHandler struct {
 	addprefix   string
 	indexname   string
 	dirredirect bool
+	supportgzip bool
 	headers     map[string]string
 	methodmap   map[string]map[uint16]int
 	rwlock      sync.RWMutex
@@ -304,6 +305,52 @@ func (h *ZipHandler) handle_raw(w http.ResponseWriter, r *http.Request, filemap 
 	return fmt.Errorf("not found")
 }
 
+// handle_gz serves a `<name>.gz` URL by sending the deflate entry `<name>`
+// wrapped as gzip. It is only called when no real entry named `<name>.gz`
+// exists, and returns true when it wrote the response.
+func (h *ZipHandler) handle_gz(w http.ResponseWriter, r *http.Request, fname string, statuscode *int) bool {
+	before, ok := strings.CutSuffix(fname, ".gz")
+	if !ok {
+		return false
+	}
+	idx, ok := h.methodmap[before][zip.Deflate]
+	if !ok {
+		return false
+	}
+	slog.Debug("gzip file", "name", fname)
+	fi := h.getidx(idx)
+	if fi == nil {
+		slog.Error("cannot find", "idx", idx)
+		*statuscode = http.StatusInternalServerError
+		w.WriteHeader(*statuscode)
+		fmt.Fprint(w, "internal server error")
+		return true
+	}
+	etag := makeGzipETag(fi)
+	w.Header().Set("Content-Type", "application/gzip")
+	for k, v := range h.headers {
+		w.Header().Set(k, v)
+	}
+	if conditional(r, etag, fi) {
+		*statuscode = http.StatusNotModified
+		w.Header().Add("ETag", etag)
+		w.Header().Add("Last-Modified", fi.Modified.Format(http.TimeFormat))
+		w.WriteHeader(*statuscode)
+		return true
+	}
+	w.Header().Add("ETag", etag)
+	w.Header().Add("Last-Modified", fi.Modified.Format(http.TimeFormat))
+	w.Header().Add("Content-Length", strconv.FormatUint(fi.CompressedSize64+GzipHeaderSize+GzipFooterSize, 10))
+	*statuscode = http.StatusOK
+	w.WriteHeader(*statuscode)
+	written, err := CopyGzip(w, fi)
+	if err != nil {
+		slog.Error("copygzip", "error", err, "written", written)
+	}
+	slog.Debug("copygzip", "written", written)
+	return true
+}
+
 func (h *ZipHandler) handle_normal(w http.ResponseWriter, r *http.Request, filemap map[uint16]int, fname string, statuscode *int) error {
 	var mtd uint16
 	for mtd = range filemap {
@@ -352,6 +399,12 @@ func addVary(hdr http.Header, value string) {
 // quoted form of RFC 9110.
 func makeETag(fi *zip.File) string {
 	return `W/"` + strconv.FormatUint(uint64(fi.CRC32), 16) + `"`
+}
+
+// makeGzipETag returns a weak entity-tag for the gzip representation served
+// by a `<name>.gz` URL, distinct from the plain entry's tag.
+func makeGzipETag(fi *zip.File) string {
+	return `W/"` + strconv.FormatUint(uint64(fi.CRC32), 16) + `-gz"`
 }
 
 // weakETagEqual compares two entity-tags with the weak comparison of
@@ -486,26 +539,10 @@ func (h *ZipHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(statuscode)
 		return
 	}
-	if before, ok := strings.CutSuffix(fname, ".gz"); ok {
-		if idx, ok := h.methodmap[before][zip.Deflate]; ok {
-			slog.Debug("gzip file", "name", fname)
-			fi := h.getidx(idx)
-			if fi == nil {
-				slog.Error("cannot find", "idx", idx)
-				return
-			}
-			etag := "W/" + strconv.FormatUint(uint64(fi.CRC32), 16)
-			w.Header().Set("Content-Type", "application/gzip")
-			w.Header().Set("ETag", etag+"_gz")
-			written, err := CopyGzip(w, fi)
-			if err != nil {
-				slog.Error("copygzip", "error", err, "written", written)
-			}
-			slog.Debug("copygzip", "written", written)
-			return
-		}
-	}
 	filebyenc, ok := h.methodmap[fname]
+	if (!ok || len(filebyenc) == 0) && h.supportgzip && h.handle_gz(w, r, fname, &statuscode) {
+		return
+	}
 	if !ok || len(filebyenc) == 0 {
 		statuscode = http.StatusNotFound
 		w.WriteHeader(statuscode)
@@ -739,10 +776,18 @@ type WebServer struct {
 	InMemory          bool             `long:"in-memory" description:"load zip to memory"`
 	Headers           []string         `short:"H" long:"header" description:"custom response headers"`
 	AutoReload        bool             `long:"autoreload" description:"detect zip file change and reload"`
-	SupportGzip       bool             `long:"support-gz" description:"support *.gz URL"`
+	SupportGzip       bool             `long:"support-gz" description:"support *.gz URL (enabled by default, kept for compatibility)"`
+	NoSupportGzip     bool             `long:"no-support-gz" description:"disable *.gz URL"`
 	OpenTelemetry     bool             `long:"opentelemetry" description:"otel trace setup"`
 	server            http.Server
 	handler           ZipHandler
+}
+
+// gzipSupport reports whether `<name>.gz` URLs are enabled. Support is on by
+// default and `--no-support-gz` turns it off; `--support-gz` is accepted for
+// compatibility.
+func (cmd *WebServer) gzipSupport() bool {
+	return !cmd.NoSupportGzip
 }
 
 func (cmd *WebServer) Execute(args []string) (err error) {
@@ -754,6 +799,7 @@ func (cmd *WebServer) Execute(args []string) (err error) {
 		addprefix:   cmd.AddPrefix,
 		indexname:   cmd.IndexFilename,
 		dirredirect: cmd.DirRedirect,
+		supportgzip: cmd.gzipSupport(),
 		methodmap:   make(map[string]map[uint16]int),
 		headers:     make(map[string]string),
 		accesslog:   slog.With("type", "accesslog"),
