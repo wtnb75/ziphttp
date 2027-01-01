@@ -1309,6 +1309,171 @@ func TestInitializeInMemoryMissingFile(t *testing.T) {
 	}
 }
 
+func TestReadArchiveBytesErrors(t *testing.T) {
+	t.Parallel()
+	if _, err := readArchiveBytes("/no/such/archive.zip", 0); err == nil {
+		t.Error("expected error for a missing archive")
+	}
+	path := writeTempArchive(t, []byte("zip"))
+	if _, err := readArchiveBytes(path, -1); err == nil {
+		t.Error("expected error for a negative offset")
+	}
+}
+
+func initTestHandler(t *testing.T, path string, inmemory bool) *ZipHandler {
+	t.Helper()
+	h := &ZipHandler{methodmap: make(map[string]map[uint16]int), indexname: "index.html"}
+	if err := h.initialize([]string{path}, inmemory); err != nil {
+		t.Fatal("initialize", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	return h
+}
+
+func assertEntryServed(t *testing.T, h *ZipHandler, name string, want []byte) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/"+name, bytes.NewBuffer(nil))
+	got := httptest.NewRecorder()
+	h.ServeHTTP(got, req)
+	if got.Code != http.StatusOK {
+		t.Errorf("GET %s status = %d, want 200", name, got.Code)
+	}
+	if !bytes.Equal(got.Body.Bytes(), want) {
+		t.Errorf("GET %s body = %q, want %q", name, got.Body.Bytes(), want)
+	}
+}
+
+func TestInMemoryServeSmallZip(t *testing.T) {
+	t.Parallel()
+	data := buildStoredZip(t, "", rawZipEntry{name: "a.txt", content: []byte("hi")})
+	if len(data) >= 512 {
+		t.Fatalf("test zip size = %d, want < 512", len(data))
+	}
+	h := initTestHandler(t, writeTempArchive(t, data), true)
+	assertEntryServed(t, h, "a.txt", []byte("hi"))
+}
+
+func TestInMemoryServeMaxCommentZip(t *testing.T) {
+	t.Parallel()
+	data := buildStoredZip(t, strings.Repeat("c", 65535), rawZipEntry{name: "hello.txt", content: []byte("hello")})
+	h := initTestHandler(t, writeTempArchive(t, data), true)
+	assertEntryServed(t, h, "hello.txt", []byte("hello"))
+}
+
+func TestInMemoryServePrefixedZip(t *testing.T) {
+	t.Parallel()
+	zipBytes := buildStoredZip(t, "",
+		rawZipEntry{name: "a.txt", content: []byte("alpha")},
+		rawZipEntry{name: "b.txt", content: []byte("beta")},
+	)
+	prefix := bytes.Repeat([]byte("MZ-executable-prefix-"), 256)
+	path := writeTempArchive(t, append(append([]byte{}, prefix...), zipBytes...))
+	h := initTestHandler(t, path, true)
+	assertEntryServed(t, h, "a.txt", []byte("alpha"))
+	assertEntryServed(t, h, "b.txt", []byte("beta"))
+}
+
+func TestInMemoryServeLocalExtraDiffersFromCentral(t *testing.T) {
+	t.Parallel()
+	shortExtra := []byte{0xca, 0xfe, 0x02, 0x00, 0x09, 0x09}
+	longExtra := []byte{0xca, 0xfe, 0x08, 0x00, 1, 2, 3, 4, 5, 6, 7, 8}
+	cases := []struct {
+		name         string
+		localExtra   []byte
+		centralExtra []byte
+	}{
+		{name: "local longer than central", localExtra: longExtra, centralExtra: shortExtra},
+		{name: "local shorter than central", localExtra: shortExtra, centralExtra: longExtra},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			data := buildRawZip(t, []rawZipEntry{{
+				name:         "hello.txt",
+				content:      []byte("hello"),
+				localExtra:   tc.localExtra,
+				centralExtra: tc.centralExtra,
+			}}, nil)
+			h := initTestHandler(t, writeTempArchive(t, data), true)
+			assertEntryServed(t, h, "hello.txt", []byte("hello"))
+		})
+	}
+}
+
+func TestInMemoryServeEmptyZip(t *testing.T) {
+	t.Parallel()
+	data := buildStoredZip(t, "")
+	path := writeTempArchive(t, data)
+	for _, inmemory := range []bool{false, true} {
+		name := "file"
+		if inmemory {
+			name = "memory"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := initTestHandler(t, path, inmemory)
+			if len(h.methodmap) != 0 {
+				t.Errorf("methodmap length = %d, want 0", len(h.methodmap))
+			}
+		})
+	}
+}
+
+func TestInMemoryServeCentralDirectoryOrder(t *testing.T) {
+	t.Parallel()
+	entries := []rawZipEntry{
+		{name: "first.txt", content: []byte("first")},
+		{name: "second.txt", content: []byte("second")},
+	}
+	zipBytes := buildRawZip(t, entries, []int{1, 0})
+	prefix := bytes.Repeat([]byte("prefix"), 128)
+	cases := []struct {
+		name   string
+		prefix []byte
+	}{
+		{name: "no prefix"},
+		{name: "with prefix", prefix: prefix},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := writeTempArchive(t, append(append([]byte{}, tc.prefix...), zipBytes...))
+			h := initTestHandler(t, path, true)
+			assertEntryServed(t, h, "first.txt", []byte("first"))
+			assertEntryServed(t, h, "second.txt", []byte("second"))
+		})
+	}
+}
+
+func TestInMemoryServeZip64(t *testing.T) {
+	t.Parallel()
+	const entryCount = 65536
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for i := 0; i < entryCount; i++ {
+		fw, err := zw.CreateHeader(&zip.FileHeader{
+			Name:   "f" + strconv.Itoa(i) + ".txt",
+			Method: zip.Store,
+		})
+		if err != nil {
+			t.Fatal("CreateHeader", err)
+		}
+		if i == entryCount-1 {
+			if _, err := fw.Write([]byte("last")); err != nil {
+				t.Fatal("write last entry", err)
+			}
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	h := initTestHandler(t, writeTempArchive(t, buf.Bytes()), true)
+	if len(h.methodmap) != entryCount {
+		t.Errorf("methodmap length = %d, want %d", len(h.methodmap), entryCount)
+	}
+	assertEntryServed(t, h, "f65535.txt", []byte("last"))
+}
+
 func TestReloadError(t *testing.T) {
 	oldArchive := globalOption.Archive
 	oldSelf := globalOption.Self

@@ -6,9 +6,11 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -173,14 +175,16 @@ func TestArchiveOffsetInvalidCentralDirectorySignature(t *testing.T) {
 
 	// 500 zero bytes of padding, then a hand-built 22-byte EOCD record
 	// whose cdsize (50) points back into the zero padding -- so the
-	// "central directory head" ArchiveOffset seeks to is all zero bytes,
-	// which can never start with the PK\x01\x02 signature.
+	// central directory entry archive/zip reads is all zero bytes, which
+	// can never start with the PK\x01\x02 signature. The record count is 1
+	// so the malformed central directory is rejected.
 	padding := make([]byte, 500)
 	if _, err := tmpf.Write(padding); err != nil {
 		t.Fatal("write padding", err)
 	}
 	eocd := make([]byte, 22)
 	copy(eocd[0:4], []byte{0x50, 0x4b, 0x05, 0x06})
+	binary.LittleEndian.PutUint16(eocd[10:12], 1)  // total entries
 	binary.LittleEndian.PutUint32(eocd[12:16], 50) // cdsize
 	if _, err := tmpf.Write(eocd); err != nil {
 		t.Fatal("write eocd", err)
@@ -230,6 +234,254 @@ func TestArchiveOffsetOld(t *testing.T) {
 	}
 	if res < 0 {
 		t.Error("offset", res)
+	}
+}
+
+// rawZipEntry describes a stored entry for building a ZIP by hand.
+type rawZipEntry struct {
+	name         string
+	content      []byte
+	localExtra   []byte
+	centralExtra []byte
+}
+
+// buildRawZip returns an uncompressed ZIP with the given local entries.
+// Central directory records are written in centralOrder (indexes into
+// entries); when centralOrder is nil, entries order is used.
+func buildRawZip(t *testing.T, entries []rawZipEntry, centralOrder []int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	localOffsets := make([]uint32, len(entries))
+	for i, e := range entries {
+		localOffsets[i] = uint32(buf.Len())
+		crc := crc32.ChecksumIEEE(e.content)
+		size := uint32(len(e.content))
+		var hdr [30]byte
+		binary.LittleEndian.PutUint32(hdr[0:4], 0x04034b50)
+		binary.LittleEndian.PutUint16(hdr[4:6], 20)
+		binary.LittleEndian.PutUint32(hdr[14:18], crc)
+		binary.LittleEndian.PutUint32(hdr[18:22], size)
+		binary.LittleEndian.PutUint32(hdr[22:26], size)
+		binary.LittleEndian.PutUint16(hdr[26:28], uint16(len(e.name)))
+		binary.LittleEndian.PutUint16(hdr[28:30], uint16(len(e.localExtra)))
+		buf.Write(hdr[:])
+		buf.WriteString(e.name)
+		buf.Write(e.localExtra)
+		buf.Write(e.content)
+	}
+	cdStart := uint32(buf.Len())
+	if centralOrder == nil {
+		centralOrder = make([]int, len(entries))
+		for i := range entries {
+			centralOrder[i] = i
+		}
+	}
+	for _, idx := range centralOrder {
+		e := entries[idx]
+		crc := crc32.ChecksumIEEE(e.content)
+		size := uint32(len(e.content))
+		var hdr [46]byte
+		binary.LittleEndian.PutUint32(hdr[0:4], 0x02014b50)
+		binary.LittleEndian.PutUint16(hdr[4:6], 20)
+		binary.LittleEndian.PutUint16(hdr[6:8], 20)
+		binary.LittleEndian.PutUint32(hdr[16:20], crc)
+		binary.LittleEndian.PutUint32(hdr[20:24], size)
+		binary.LittleEndian.PutUint32(hdr[24:28], size)
+		binary.LittleEndian.PutUint16(hdr[28:30], uint16(len(e.name)))
+		binary.LittleEndian.PutUint16(hdr[30:32], uint16(len(e.centralExtra)))
+		binary.LittleEndian.PutUint32(hdr[42:46], localOffsets[idx])
+		buf.Write(hdr[:])
+		buf.WriteString(e.name)
+		buf.Write(e.centralExtra)
+	}
+	cdSize := uint32(buf.Len()) - cdStart
+	var eocd [22]byte
+	binary.LittleEndian.PutUint32(eocd[0:4], 0x06054b50)
+	binary.LittleEndian.PutUint16(eocd[8:10], uint16(len(entries)))
+	binary.LittleEndian.PutUint16(eocd[10:12], uint16(len(entries)))
+	binary.LittleEndian.PutUint32(eocd[12:16], cdSize)
+	binary.LittleEndian.PutUint32(eocd[16:20], cdStart)
+	buf.Write(eocd[:])
+	return buf.Bytes()
+}
+
+// buildStoredZip returns a ZIP written by archive/zip using the store method.
+func buildStoredZip(t *testing.T, comment string, entries ...rawZipEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	if comment != "" {
+		if err := zw.SetComment(comment); err != nil {
+			t.Fatal("SetComment", err)
+		}
+	}
+	for _, e := range entries {
+		fw, err := zw.CreateHeader(&zip.FileHeader{Name: e.name, Method: zip.Store})
+		if err != nil {
+			t.Fatal("CreateHeader", err)
+		}
+		if _, err := fw.Write(e.content); err != nil {
+			t.Fatal("write entry", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	return buf.Bytes()
+}
+
+func writeTempArchive(t *testing.T, data []byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "archive.zip")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal("write archive", err)
+	}
+	return path
+}
+
+func TestArchiveOffsetSmallZip(t *testing.T) {
+	t.Parallel()
+	data := buildStoredZip(t, "", rawZipEntry{name: "a.txt", content: []byte("hi")})
+	if len(data) >= 512 {
+		t.Fatalf("test zip size = %d, want < 512", len(data))
+	}
+	got, err := ArchiveOffset(writeTempArchive(t, data))
+	if err != nil {
+		t.Fatal("ArchiveOffset", err)
+	}
+	if got != 0 {
+		t.Error("offset", got, "want 0")
+	}
+}
+
+func TestArchiveOffsetMaxComment(t *testing.T) {
+	t.Parallel()
+	data := buildStoredZip(t, strings.Repeat("c", 65535), rawZipEntry{name: "hello.txt", content: []byte("hello")})
+	got, err := ArchiveOffset(writeTempArchive(t, data))
+	if err != nil {
+		t.Fatal("ArchiveOffset", err)
+	}
+	if got != 0 {
+		t.Error("offset", got, "want 0")
+	}
+}
+
+func TestArchiveOffsetPrefixed(t *testing.T) {
+	t.Parallel()
+	zipBytes := buildStoredZip(t, "",
+		rawZipEntry{name: "a.txt", content: []byte("alpha")},
+		rawZipEntry{name: "b.txt", content: []byte("beta")},
+	)
+	prefix := bytes.Repeat([]byte("MZ-executable-prefix-"), 256)
+	path := writeTempArchive(t, append(append([]byte{}, prefix...), zipBytes...))
+
+	got, err := ArchiveOffset(path)
+	if err != nil {
+		t.Fatal("ArchiveOffset", err)
+	}
+	if got != int64(len(prefix)) {
+		t.Errorf("offset = %d, want %d", got, len(prefix))
+	}
+	buf, err := readArchiveBytes(path, got)
+	if err != nil {
+		t.Fatal("readArchiveBytes", err)
+	}
+	if !bytes.Equal(buf, zipBytes) {
+		t.Errorf("in-memory buffer length = %d, want zip length %d without prefix", len(buf), len(zipBytes))
+	}
+}
+
+func TestArchiveOffsetLocalExtraDiffersFromCentral(t *testing.T) {
+	t.Parallel()
+	prefix := bytes.Repeat([]byte("prefix"), 64)
+	shortExtra := []byte{0xca, 0xfe, 0x02, 0x00, 0x09, 0x09}
+	longExtra := []byte{0xca, 0xfe, 0x08, 0x00, 1, 2, 3, 4, 5, 6, 7, 8}
+	bigExtra := bytes.Repeat([]byte{0x55}, 4096)
+	cases := []struct {
+		name         string
+		prefix       []byte
+		localExtra   []byte
+		centralExtra []byte
+	}{
+		{name: "local longer than central", localExtra: longExtra, centralExtra: shortExtra},
+		{name: "local shorter than central", localExtra: shortExtra, centralExtra: longExtra},
+		{name: "local only", localExtra: longExtra},
+		{name: "central only", centralExtra: longExtra},
+		{name: "prefixed local longer", prefix: prefix, localExtra: longExtra, centralExtra: shortExtra},
+		{name: "local extra beyond first window", prefix: prefix, localExtra: bigExtra, centralExtra: shortExtra},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			zipBytes := buildRawZip(t, []rawZipEntry{{
+				name:         "hello.txt",
+				content:      []byte("hello"),
+				localExtra:   tc.localExtra,
+				centralExtra: tc.centralExtra,
+			}}, nil)
+			path := writeTempArchive(t, append(append([]byte{}, tc.prefix...), zipBytes...))
+			got, err := ArchiveOffset(path)
+			if err != nil {
+				t.Fatal("ArchiveOffset", err)
+			}
+			if got != int64(len(tc.prefix)) {
+				t.Errorf("offset = %d, want %d", got, len(tc.prefix))
+			}
+		})
+	}
+}
+
+func TestArchiveOffsetEmptyZip(t *testing.T) {
+	t.Parallel()
+	data := buildStoredZip(t, "")
+	if len(data) != 22 {
+		t.Fatalf("empty zip length = %d, want 22", len(data))
+	}
+	got, err := ArchiveOffset(writeTempArchive(t, data))
+	if err != nil {
+		t.Fatal("ArchiveOffset", err)
+	}
+	if got != 0 {
+		t.Error("offset", got, "want 0")
+	}
+}
+
+func TestArchiveOffsetBrokenLocalHeader(t *testing.T) {
+	t.Parallel()
+	data := buildRawZip(t, []rawZipEntry{{name: "a.txt", content: []byte("a")}}, nil)
+	copy(data[0:4], []byte{0, 0, 0, 0}) // destroy the local header signature
+	if _, err := ArchiveOffset(writeTempArchive(t, data)); err == nil {
+		t.Error("expected error for a broken local header")
+	}
+}
+
+func TestArchiveOffsetCentralDirectoryOrder(t *testing.T) {
+	t.Parallel()
+	prefix := bytes.Repeat([]byte("prefix"), 32)
+	entries := []rawZipEntry{
+		{name: "first.txt", content: []byte("first")},
+		{name: "second.txt", content: []byte("second")},
+	}
+	zipBytes := buildRawZip(t, entries, []int{1, 0})
+	cases := []struct {
+		name   string
+		prefix []byte
+	}{
+		{name: "no prefix"},
+		{name: "with prefix", prefix: prefix},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := writeTempArchive(t, append(append([]byte{}, tc.prefix...), zipBytes...))
+			got, err := ArchiveOffset(path)
+			if err != nil {
+				t.Fatal("ArchiveOffset", err)
+			}
+			if got != int64(len(tc.prefix)) {
+				t.Errorf("offset = %d, want %d", got, len(tc.prefix))
+			}
+		})
 	}
 }
 

@@ -118,45 +118,125 @@ func ArchiveOffset(archivefile string) (int64, error) {
 		return 0, err
 	}
 	defer fp.Close()
-	cur, err := fp.Seek(-512, io.SeekEnd)
+	st, err := fp.Stat()
 	if err != nil {
-		slog.Error("seek", "name", archivefile, "error", err, "cur", cur)
+		slog.Error("stat archive", "name", archivefile, "error", err)
 		return 0, err
 	}
+	zr, err := zip.NewReader(fp, st.Size())
+	if err != nil {
+		slog.Error("open zip", "name", archivefile, "error", err)
+		return 0, err
+	}
+	if len(zr.File) == 0 {
+		return 0, nil
+	}
+	var base int64 = -1
+	for _, f := range zr.File {
+		off, err := localHeaderOffset(fp, f)
+		if err != nil {
+			slog.Error("local header offset", "name", archivefile, "file", f.Name, "error", err)
+			return 0, err
+		}
+		if base < 0 || off < base {
+			base = off
+		}
+	}
+	return base, nil
+}
 
-	// read end of central directory
-	tail := make([]byte, 512)
-	sz, err := fp.Read(tail)
-	if err != nil && err != io.EOF {
-		slog.Error("read(tail)", "name", archivefile, "error", err, "size", sz)
-		return 0, err
-	}
-	idx := bytes.LastIndex(tail[0:sz], []byte{0x50, 0x4b, 0x05, 0x06})
-	if idx == -1 {
-		slog.Error("end of central directory not found", "name", archivefile, "bytes", tail)
-		return 0, fmt.Errorf("end of central directory not found: %s", archivefile)
-	}
-	if idx+0xc+4 > sz {
-		slog.Error("end of central directory record truncated", "name", archivefile, "idx", idx, "size", sz)
-		return 0, fmt.Errorf("end of central directory record truncated: %s", archivefile)
-	}
-	cdsize := binary.LittleEndian.Uint32(tail[idx+0xc : idx+0xc+4])
-	cur, err = fp.Seek(-512+int64(idx)-int64(cdsize), io.SeekEnd)
+const zipLocalFileHeaderSignature = 0x04034b50
+
+// localHeaderOffset returns the file offset of f's local file header.
+// f.DataOffset() points at the entry data, so the local header sits right
+// before it. The local extra field can differ in length from the central
+// directory's Extra, so the length is read from the local header itself
+// instead of being derived from the central directory.
+func localHeaderOffset(r io.ReaderAt, f *zip.File) (int64, error) {
+	dataOffset, err := f.DataOffset()
 	if err != nil {
-		slog.Error("seek central directory head", "name", archivefile, "error", err, "cdsize", cdsize, "cur", cur)
 		return 0, err
 	}
-	cdhead := make([]byte, 0x30)
-	_, err = fp.Read(cdhead)
+	name := []byte(f.Name)
+	headerLen := int64(ZipLocalFileHeaderSize + len(name))
+	// Fast path: the local extra field is usually empty and the local name
+	// has the same length as the central directory's name.
+	if fast := dataOffset - headerLen; fast >= 0 {
+		buf := make([]byte, headerLen)
+		if _, err := r.ReadAt(buf, fast); err == nil && isLocalHeader(buf, name) {
+			return fast, nil
+		}
+	}
+	// Slow path: search backwards for a local header whose extra field makes
+	// it end exactly at DataOffset. The extra field length is 16 bits, so
+	// the header starts at most ZipLocalFileHeaderSize + len(name) + 0xffff
+	// bytes before the data. Read a small window first and grow to the
+	// maximum only when the extra field is large.
+	scan := func(buf []byte, start int64) (int64, bool) {
+		for i := len(buf) - ZipLocalFileHeaderSize; i >= 0; i-- {
+			if binary.LittleEndian.Uint32(buf[i:i+4]) != zipLocalFileHeaderSignature {
+				continue
+			}
+			nameLen := int(binary.LittleEndian.Uint16(buf[i+26 : i+28]))
+			extraLen := int(binary.LittleEndian.Uint16(buf[i+28 : i+30]))
+			if i+ZipLocalFileHeaderSize+nameLen+extraLen != len(buf) {
+				continue
+			}
+			if nameLen != len(name) || !bytes.Equal(buf[i+ZipLocalFileHeaderSize:i+ZipLocalFileHeaderSize+nameLen], name) {
+				continue
+			}
+			return start + int64(i), true
+		}
+		return 0, false
+	}
+	readWindow := func(size int64) ([]byte, int64, error) {
+		start := dataOffset - size
+		if start < 0 {
+			start = 0
+		}
+		buf := make([]byte, dataOffset-start)
+		if _, err := r.ReadAt(buf, start); err != nil {
+			return nil, 0, err
+		}
+		return buf, start, nil
+	}
+	maxSize := headerLen + 0xffff
+	firstSize := headerLen + 1024
+	if firstSize > maxSize {
+		firstSize = maxSize
+	}
+	buf, start, err := readWindow(firstSize)
 	if err != nil {
-		slog.Error("read central directory head", "name", archivefile, "error", err, "cdsize", cdsize)
 		return 0, err
 	}
-	if !bytes.HasPrefix(cdhead, []byte{0x50, 0x4b, 0x1, 0x2}) {
-		slog.Error("invalid signature", "signature", cdhead[0:4])
-		return 0, fmt.Errorf("invalid central directory signature: %x", cdhead[0:4])
+	if off, ok := scan(buf, start); ok {
+		return off, nil
 	}
-	return int64(binary.LittleEndian.Uint32(cdhead[0x2a:0x2e])), nil
+	if start > 0 && firstSize < maxSize {
+		buf, start, err = readWindow(maxSize)
+		if err != nil {
+			return 0, err
+		}
+		if off, ok := scan(buf, start); ok {
+			return off, nil
+		}
+	}
+	return 0, fmt.Errorf("local header not found: %s", f.Name)
+}
+
+func isLocalHeader(buf []byte, name []byte) bool {
+	if len(buf) != ZipLocalFileHeaderSize+len(name) {
+		return false
+	}
+	if binary.LittleEndian.Uint32(buf[0:4]) != zipLocalFileHeaderSignature {
+		return false
+	}
+	nameLen := int(binary.LittleEndian.Uint16(buf[26:28]))
+	extraLen := int(binary.LittleEndian.Uint16(buf[28:30]))
+	if nameLen != len(name) || extraLen != 0 {
+		return false
+	}
+	return bytes.Equal(buf[ZipLocalFileHeaderSize:], name)
 }
 
 func ArchiveOffset_Old(archivefile string) (int64, error) {
