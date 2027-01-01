@@ -1117,21 +1117,81 @@ func TestZstdFallbackToNormal(t *testing.T) {
 
 func makeRawEntryZip(t *testing.T, name string, method uint16, content []byte) []byte {
 	t.Helper()
-	buf := &bytes.Buffer{}
-	zw := zip.NewWriter(buf)
+	return makeRawZip(t, testRawZipEntry{
+		name:    name,
+		method:  method,
+		content: content,
+		crc32:   crc32.ChecksumIEEE(content),
+	})
+}
+
+type testRawZipEntry struct {
+	name     string
+	method   uint16
+	content  []byte
+	crc32    uint32
+	modified time.Time
+}
+
+func addRawZipEntry(t *testing.T, zw *zip.Writer, e testRawZipEntry) {
+	t.Helper()
 	fh := &zip.FileHeader{
-		Name:               name,
-		Method:             method,
-		CRC32:              crc32.ChecksumIEEE(content),
-		CompressedSize64:   uint64(len(content)),
-		UncompressedSize64: uint64(len(content)),
+		Name:               e.name,
+		Method:             e.method,
+		CRC32:              e.crc32,
+		CompressedSize64:   uint64(len(e.content)),
+		UncompressedSize64: uint64(len(e.content)),
+		Modified:           e.modified,
 	}
 	fw, err := zw.CreateRaw(fh)
 	if err != nil {
 		t.Fatal("create raw", err)
 	}
+	if len(e.content) != 0 {
+		if _, err := fw.Write(e.content); err != nil {
+			t.Fatal("write raw", err)
+		}
+	}
+}
+
+func makeRawZip(t *testing.T, entries ...testRawZipEntry) []byte {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	zw := zip.NewWriter(buf)
+	for _, e := range entries {
+		addRawZipEntry(t, zw, e)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	return buf.Bytes()
+}
+
+func addCompressedZipEntry(t *testing.T, zw *zip.Writer, name string, method uint16, content []byte, modified time.Time) {
+	t.Helper()
+	fw, err := zw.CreateHeader(&zip.FileHeader{
+		Name:     name,
+		Method:   method,
+		Modified: modified,
+	})
+	if err != nil {
+		t.Fatal("create header", err)
+	}
 	if _, err := fw.Write(content); err != nil {
-		t.Fatal("write raw", err)
+		t.Fatal("write content", err)
+	}
+}
+
+// makeMultiMethodZip builds one archive holding the same content as several
+// compressed methods so that Accept-Encoding can select any of them.
+func makeMultiMethodZip(t *testing.T, name string, content []byte) []byte {
+	t.Helper()
+	buf := &bytes.Buffer{}
+	zw := zip.NewWriter(buf)
+	MakeZstdWriter(zw, -1)
+	MakeBrotliWriter(zw, -1)
+	for _, method := range []uint16{zip.Deflate, Zstd, Brotli} {
+		addCompressedZipEntry(t, zw, name, method, content, time.Time{})
 	}
 	if err := zw.Close(); err != nil {
 		t.Fatal("close zip", err)
@@ -1525,6 +1585,298 @@ func TestMultipleArchiveInitializeAndServe(t *testing.T) {
 	}
 	if !strings.Contains(got.Body.String(), "from-custom") {
 		t.Error("body", got.Body.String())
+	}
+}
+
+func TestServeHTTPRejectsEntryWithDifferentCRC(t *testing.T) {
+	t.Parallel()
+	firstContent := []byte("from-first")
+	first := makeRawZip(t, testRawZipEntry{
+		name:    "page.txt",
+		method:  zip.Store,
+		content: firstContent,
+		crc32:   crc32.ChecksumIEEE(firstContent),
+	})
+	second := makeMultiMethodZip(t, "page.txt", []byte("from-second"))
+	hdl := ZipHandler{indexname: "index.html"}
+	if err := hdl.initialize_memory([][]byte{first, second}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	wantETag := `W/"` + strconv.FormatUint(uint64(crc32.ChecksumIEEE(firstContent)), 16) + `"`
+	for _, enc := range []string{"", "gzip", "deflate", "br", "zstd", "identity", "gzip, br, zstd"} {
+		t.Run("accept="+enc, func(t *testing.T) {
+			for i := 0; i < 8; i++ {
+				req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/page.txt", nil)
+				if enc != "" {
+					req.Header.Set("Accept-Encoding", enc)
+				}
+				got := httptest.NewRecorder()
+				hdl.ServeHTTP(got, req)
+				if got.Code != http.StatusOK {
+					t.Fatalf("status = %d, want 200", got.Code)
+				}
+				if body := got.Body.String(); body != "from-first" {
+					t.Fatalf("body = %q, want from-first", body)
+				}
+				if ce := got.Result().Header.Get("Content-Encoding"); ce != "" {
+					t.Fatalf("content-encoding = %q, want empty", ce)
+				}
+				if etag := got.Result().Header.Get("ETag"); etag != wantETag {
+					t.Fatalf("etag = %q, want %q", etag, wantETag)
+				}
+			}
+		})
+	}
+}
+
+func TestServeHTTPRejectsEntryWithDifferentCRCZero(t *testing.T) {
+	t.Parallel()
+	firstContent := []byte("from-first")
+	tests := []struct {
+		name     string
+		first    testRawZipEntry
+		second   []byte
+		wantBody string
+		wantETag string
+	}{
+		{
+			name: "reference nonzero, later entry zero",
+			first: testRawZipEntry{
+				name:    "page.txt",
+				method:  zip.Store,
+				content: firstContent,
+				crc32:   crc32.ChecksumIEEE(firstContent),
+			},
+			second: makeRawZip(t, testRawZipEntry{
+				name:    "page.txt",
+				method:  Brotli,
+				content: []byte("raw-brotli"),
+				crc32:   0,
+			}),
+			wantBody: "from-first",
+			wantETag: `W/"` + strconv.FormatUint(uint64(crc32.ChecksumIEEE(firstContent)), 16) + `"`,
+		},
+		{
+			name: "reference zero, later entry nonzero",
+			first: testRawZipEntry{
+				name:   "page.txt",
+				method: zip.Store,
+				crc32:  0,
+			},
+			second:   makeMultiMethodZip(t, "page.txt", []byte("from-second")),
+			wantBody: "",
+			wantETag: `W/"0"`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			hdl := ZipHandler{indexname: "index.html"}
+			if err := hdl.initialize_memory([][]byte{makeRawZip(t, tc.first), tc.second}); err != nil {
+				t.Fatal("initialize", err)
+			}
+			for _, enc := range []string{"", "gzip", "deflate", "br", "zstd"} {
+				for i := 0; i < 8; i++ {
+					req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/page.txt", nil)
+					if enc != "" {
+						req.Header.Set("Accept-Encoding", enc)
+					}
+					got := httptest.NewRecorder()
+					hdl.ServeHTTP(got, req)
+					if got.Code != http.StatusOK {
+						t.Fatalf("accept=%q status = %d, want 200", enc, got.Code)
+					}
+					if body := got.Body.String(); body != tc.wantBody {
+						t.Fatalf("accept=%q body = %q, want %q", enc, body, tc.wantBody)
+					}
+					if ce := got.Result().Header.Get("Content-Encoding"); ce != "" {
+						t.Fatalf("accept=%q content-encoding = %q, want empty", enc, ce)
+					}
+					if etag := got.Result().Header.Get("ETag"); etag != tc.wantETag {
+						t.Fatalf("accept=%q etag = %q, want %q", enc, etag, tc.wantETag)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPickRepresentative(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		methods []uint16
+		want    uint16
+		ok      bool
+	}{
+		{"empty", nil, 0, false},
+		{"store before deflate", []uint16{zip.Deflate, zip.Store}, zip.Store, true},
+		{"deflate before brotli", []uint16{Brotli, zip.Deflate}, zip.Deflate, true},
+		{"brotli before zstd", []uint16{Zstd, Brotli}, Brotli, true},
+		{"zstd before unsupported", []uint16{Lzma, Zstd}, Zstd, true},
+		{"unsupported sorted", []uint16{Xz, Lzma, Bzip2}, Bzip2, true},
+		{"lzma only", []uint16{Lzma}, Lzma, true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			filemap := make(map[uint16]int, len(tc.methods))
+			for _, m := range tc.methods {
+				filemap[m] = 0
+			}
+			got, ok := pickRepresentative(filemap)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("pickRepresentative = (%d, %v), want (%d, %v)", got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+func TestServeHTTPDecompressedResponseUsesFixedRepresentativeEntry(t *testing.T) {
+	t.Parallel()
+	// Four bytes whose CRC32 is zero, so the second entry shares the
+	// representative's CRC32 without sharing its content.
+	crcZero := []byte{0x9d, 0x0a, 0xd9, 0x6d}
+	if crc32.ChecksumIEEE(crcZero) != 0 {
+		t.Fatal("test data CRC32 is not zero")
+	}
+	t0 := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	t1 := t0.Add(24 * time.Hour)
+	first := makeRawZip(t, testRawZipEntry{
+		name:     "page.txt",
+		method:   zip.Store,
+		crc32:    0,
+		modified: t0,
+	})
+	buf := &bytes.Buffer{}
+	zw := zip.NewWriter(buf)
+	MakeZstdWriter(zw, -1)
+	addCompressedZipEntry(t, zw, "page.txt", Zstd, crcZero, t1)
+	if err := zw.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	hdl := ZipHandler{indexname: "index.html"}
+	if err := hdl.initialize_memory([][]byte{first, buf.Bytes()}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	for i := 0; i < 32; i++ {
+		req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/page.txt", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		got := httptest.NewRecorder()
+		hdl.ServeHTTP(got, req)
+		if got.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", got.Code)
+		}
+		if etag := got.Result().Header.Get("ETag"); etag != `W/"0"` {
+			t.Fatalf("etag = %q, want W/\"0\"", etag)
+		}
+		if cl := got.Result().Header.Get("Content-Length"); cl != "0" {
+			t.Fatalf("content-length = %q, want 0", cl)
+		}
+		if body := got.Body.Bytes(); len(body) != 0 {
+			t.Fatalf("body = %q, want empty", body)
+		}
+	}
+}
+
+func TestServeHTTPDecompressesSupportedMethodOverUnsupported(t *testing.T) {
+	t.Parallel()
+	content := []byte("hello")
+	buf := &bytes.Buffer{}
+	zw := zip.NewWriter(buf)
+	MakeBrotliWriter(zw, -1)
+	addRawZipEntry(t, zw, testRawZipEntry{
+		name:    "page.txt",
+		method:  Lzma,
+		content: content,
+		crc32:   crc32.ChecksumIEEE(content),
+	})
+	addCompressedZipEntry(t, zw, "page.txt", Brotli, content, time.Time{})
+	if err := zw.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	hdl := ZipHandler{indexname: "index.html"}
+	if err := hdl.initialize_memory([][]byte{buf.Bytes()}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	for _, accept := range []string{"", "gzip", "zstd"} {
+		for i := 0; i < 32; i++ {
+			req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/page.txt", nil)
+			if accept != "" {
+				req.Header.Set("Accept-Encoding", accept)
+			}
+			got := httptest.NewRecorder()
+			hdl.ServeHTTP(got, req)
+			if got.Code != http.StatusOK {
+				t.Fatalf("accept=%q status = %d, want 200", accept, got.Code)
+			}
+			if ce := got.Result().Header.Get("Content-Encoding"); ce != "" {
+				t.Fatalf("accept=%q content-encoding = %q, want empty", accept, ce)
+			}
+			if cl := got.Result().Header.Get("Content-Length"); cl != strconv.Itoa(len(content)) {
+				t.Fatalf("accept=%q content-length = %q, want %d", accept, cl, len(content))
+			}
+			if body := got.Body.Bytes(); !bytes.Equal(body, content) {
+				t.Fatalf("accept=%q body = %q, want %q", accept, body, content)
+			}
+		}
+	}
+}
+
+func TestServeHTTPConditionalUsesRepresentativeEntry(t *testing.T) {
+	t.Parallel()
+	content := []byte("hello")
+	tOld := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	tNew := tOld.Add(24 * time.Hour)
+	buf := &bytes.Buffer{}
+	zw := zip.NewWriter(buf)
+	// The Deflate entry is older and listed first; the representative is the
+	// Store entry, whose newer modification time decides the conditional GET.
+	addCompressedZipEntry(t, zw, "page.txt", zip.Deflate, content, tOld)
+	addCompressedZipEntry(t, zw, "page.txt", zip.Store, content, tNew)
+	if err := zw.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	hdl := ZipHandler{indexname: "index.html"}
+	if err := hdl.initialize_memory([][]byte{buf.Bytes()}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	wantETag := `W/"` + strconv.FormatUint(uint64(crc32.ChecksumIEEE(content)), 16) + `"`
+	for i := 0; i < 32; i++ {
+		req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/page.txt", nil)
+		req.Header.Set("If-Modified-Since", tOld.Format(http.TimeFormat))
+		got := httptest.NewRecorder()
+		hdl.ServeHTTP(got, req)
+		if got.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", got.Code)
+		}
+		if body := got.Body.Bytes(); !bytes.Equal(body, content) {
+			t.Fatalf("body = %q, want %q", body, content)
+		}
+		if etag := got.Result().Header.Get("ETag"); etag != wantETag {
+			t.Fatalf("etag = %q, want %q", etag, wantETag)
+		}
+		if cl := got.Result().Header.Get("Content-Length"); cl != strconv.Itoa(len(content)) {
+			t.Fatalf("content-length = %q, want %d", cl, len(content))
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/page.txt", nil)
+	req.Header.Set("If-None-Match", wantETag)
+	got := httptest.NewRecorder()
+	hdl.ServeHTTP(got, req)
+	if got.Code != http.StatusNotModified {
+		t.Fatalf("etag match status = %d, want 304", got.Code)
+	}
+	if body := got.Body.Bytes(); len(body) != 0 {
+		t.Fatalf("etag match body = %q, want empty", body)
+	}
+	req = httptest.NewRequest(http.MethodGet, "http://dummy.url.com/page.txt", nil)
+	req.Header.Set("If-Modified-Since", tNew.Format(http.TimeFormat))
+	got = httptest.NewRecorder()
+	hdl.ServeHTTP(got, req)
+	if got.Code != http.StatusNotModified {
+		t.Fatalf("modified-since match status = %d, want 304", got.Code)
+	}
+	if body := got.Body.Bytes(); len(body) != 0 {
+		t.Fatalf("modified-since match body = %q, want empty", body)
 	}
 }
 
@@ -2222,12 +2574,8 @@ func TestAutoReloadLoopInPlaceWrite(t *testing.T) {
 
 // flakyFileZip wraps a ZipFile whose File() call returns nil the second
 // time a specific index is queried, even though Files() still reports it
-// as present. init2 builds its integrity-check index (methodmap) from a
-// first pass over File(idx), then re-resolves those same indexes from
-// scratch in a second pass; a ZipFile implementation that isn't idempotent
-// between those two passes (e.g. due to a concurrent close or lazy-load
-// error) can surface a nil *zip.File on the second pass, which is the
-// scenario this simulates.
+// as present. init2 resolves each index once; indexing must not look up the
+// same entry again (e.g. from a separate integrity-check pass).
 type flakyFileZip struct {
 	inner    ZipFile
 	poisonAt int
@@ -2248,7 +2596,7 @@ func (z *flakyFileZip) Open(name string) (fs.File, error) { return z.inner.Open(
 func (z *flakyFileZip) Close() error                      { return z.inner.Close() }
 func (z *flakyFileZip) Files() int                        { return z.inner.Files() }
 
-func TestInit2SkipsNilFileDuringIntegrityCheck(t *testing.T) {
+func TestInit2LooksUpEachEntryOnce(t *testing.T) {
 	t.Parallel()
 	inner, err := NewZipFileBytes(testzip)
 	if err != nil {
@@ -2257,8 +2605,6 @@ func TestInit2SkipsNilFileDuringIntegrityCheck(t *testing.T) {
 	zf := &flakyFileZip{inner: inner, poisonAt: 1}
 
 	h := &ZipHandler{}
-	// Must not panic with a nil pointer dereference when the integrity
-	// check's second pass resolves index 1 to a nil *zip.File.
 	h.init2([]ZipFile{zf})
 
 	if len(h.snap.zipfiles) != 1 {
