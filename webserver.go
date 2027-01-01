@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -92,17 +93,95 @@ func NewZipFileFile(name string) (*ZipFileFile, error) {
 	return &res, nil
 }
 
+// zipSnapshot bundles the archives and the index built from them. It is
+// reference counted: the handler holds one reference and each request holds
+// another while it reads from the archives. The archives are closed when the
+// last reference is released, so a reload does not cut off a response that
+// is still sending from the old archives.
+type zipSnapshot struct {
+	zipfiles  []ZipFile
+	methodmap map[string]map[uint16]int
+	refs      atomic.Int64
+}
+
+// newZipSnapshot returns a snapshot holding the handler's reference.
+func newZipSnapshot(zipfiles []ZipFile, methodmap map[string]map[uint16]int) *zipSnapshot {
+	s := &zipSnapshot{zipfiles: zipfiles, methodmap: methodmap}
+	s.refs.Store(1)
+	return s
+}
+
+func (s *zipSnapshot) hold() { s.refs.Add(1) }
+
+// release drops one reference and closes the archives when none is left.
+func (s *zipSnapshot) release() {
+	if s.refs.Add(-1) != 0 {
+		return
+	}
+	for _, v := range s.zipfiles {
+		if v == nil {
+			continue
+		}
+		if err := v.Close(); err != nil {
+			slog.Error("close zipfile", "error", err)
+		}
+	}
+}
+
+func (s *zipSnapshot) exists(path string) bool {
+	_, ok := s.methodmap[path]
+	return ok
+}
+
+func (s *zipSnapshot) getidx(idx int) *zip.File {
+	for _, zf := range s.zipfiles {
+		if idx < zf.Files() {
+			return zf.File(idx)
+		}
+		idx -= zf.Files()
+	}
+	slog.Error("cannot find index", "idx", idx, "files", len(s.zipfiles))
+	return nil
+}
+
 type ZipHandler struct {
-	zipfiles    []ZipFile
+	snap        *zipSnapshot
 	stripprefix string
 	addprefix   string
 	indexname   string
 	dirredirect bool
 	supportgzip bool
 	headers     map[string]string
-	methodmap   map[string]map[uint16]int
 	rwlock      sync.RWMutex
 	accesslog   *slog.Logger
+}
+
+// acquireSnapshot returns the current snapshot with a reference held. The
+// lock is held only while the reference is taken; the response body is sent
+// without it, so a reload does not wait for a slow client.
+func (h *ZipHandler) acquireSnapshot() *zipSnapshot {
+	h.rwlock.RLock()
+	s := h.snap
+	if s != nil {
+		s.hold()
+	}
+	h.rwlock.RUnlock()
+	if s == nil {
+		// A handler built directly without initialize (tests) has no
+		// archives to keep open.
+		s = newZipSnapshot(nil, nil)
+	}
+	return s
+}
+
+// currentMethodmap returns the current index for read-only inspection.
+func (h *ZipHandler) currentMethodmap() map[string]map[uint16]int {
+	h.rwlock.RLock()
+	defer h.rwlock.RUnlock()
+	if h.snap == nil {
+		return nil
+	}
+	return h.snap.methodmap
 }
 
 type Encoding int
@@ -185,27 +264,9 @@ func (h *ZipHandler) filename(r *http.Request) string {
 	return strings.TrimPrefix(fname, "/")
 }
 
-func (h *ZipHandler) exists(path string) bool {
-	if _, ok := h.methodmap[path]; ok {
-		return true
-	}
-	return false
-}
-
-func (h *ZipHandler) getidx(idx int) *zip.File {
-	for _, zf := range h.zipfiles {
-		if idx < zf.Files() {
-			return zf.File(idx)
-		}
-		idx -= zf.Files()
-	}
-	slog.Error("cannot find index", "idx", idx, "files", len(h.zipfiles))
-	return nil
-}
-
-func (h *ZipHandler) handle_pre(w http.ResponseWriter, r *http.Request, filemap map[uint16]int, method uint16, encoding string, addsz uint64, statuscode *int) (*zip.File, error) {
+func (h *ZipHandler) handle_pre(w http.ResponseWriter, r *http.Request, snap *zipSnapshot, filemap map[uint16]int, method uint16, encoding string, addsz uint64, statuscode *int) (*zip.File, error) {
 	if idx, ok := filemap[method]; ok {
-		fi := h.getidx(idx)
+		fi := snap.getidx(idx)
 		if fi == nil {
 			slog.Error("cannot find", "idx", idx)
 			return nil, fmt.Errorf("internal error")
@@ -250,8 +311,8 @@ func (h *ZipHandler) handle_pre(w http.ResponseWriter, r *http.Request, filemap 
 	return nil, fmt.Errorf("not found")
 }
 
-func (h *ZipHandler) handle_gzip(w http.ResponseWriter, r *http.Request, filemap map[uint16]int, statuscode *int) error {
-	fi, err := h.handle_pre(w, r, filemap, zip.Deflate, "gzip", GzipHeaderSize+GzipFooterSize, statuscode)
+func (h *ZipHandler) handle_gzip(w http.ResponseWriter, r *http.Request, snap *zipSnapshot, filemap map[uint16]int, statuscode *int) error {
+	fi, err := h.handle_pre(w, r, snap, filemap, zip.Deflate, "gzip", GzipHeaderSize+GzipFooterSize, statuscode)
 	if err != nil {
 		return err
 	}
@@ -278,8 +339,8 @@ func writeInternalServerError(w http.ResponseWriter) {
 	fmt.Fprint(w, "internal server error")
 }
 
-func (h *ZipHandler) handle_raw(w http.ResponseWriter, r *http.Request, filemap map[uint16]int, method uint16, encoding string, fname string, statuscode *int) error {
-	fi, err := h.handle_pre(w, r, filemap, method, encoding, 0, statuscode)
+func (h *ZipHandler) handle_raw(w http.ResponseWriter, r *http.Request, snap *zipSnapshot, filemap map[uint16]int, method uint16, encoding string, fname string, statuscode *int) error {
+	fi, err := h.handle_pre(w, r, snap, filemap, method, encoding, 0, statuscode)
 	if err != nil {
 		return err
 	}
@@ -308,17 +369,17 @@ func (h *ZipHandler) handle_raw(w http.ResponseWriter, r *http.Request, filemap 
 // handle_gz serves a `<name>.gz` URL by sending the deflate entry `<name>`
 // wrapped as gzip. It is only called when no real entry named `<name>.gz`
 // exists, and returns true when it wrote the response.
-func (h *ZipHandler) handle_gz(w http.ResponseWriter, r *http.Request, fname string, statuscode *int) bool {
+func (h *ZipHandler) handle_gz(w http.ResponseWriter, r *http.Request, snap *zipSnapshot, fname string, statuscode *int) bool {
 	before, ok := strings.CutSuffix(fname, ".gz")
 	if !ok {
 		return false
 	}
-	idx, ok := h.methodmap[before][zip.Deflate]
+	idx, ok := snap.methodmap[before][zip.Deflate]
 	if !ok {
 		return false
 	}
 	slog.Debug("gzip file", "name", fname)
-	fi := h.getidx(idx)
+	fi := snap.getidx(idx)
 	if fi == nil {
 		slog.Error("cannot find", "idx", idx)
 		*statuscode = http.StatusInternalServerError
@@ -351,12 +412,12 @@ func (h *ZipHandler) handle_gz(w http.ResponseWriter, r *http.Request, fname str
 	return true
 }
 
-func (h *ZipHandler) handle_normal(w http.ResponseWriter, r *http.Request, filemap map[uint16]int, fname string, statuscode *int) error {
+func (h *ZipHandler) handle_normal(w http.ResponseWriter, r *http.Request, snap *zipSnapshot, filemap map[uint16]int, fname string, statuscode *int) error {
 	var mtd uint16
 	for mtd = range filemap {
 		break
 	}
-	fi, err := h.handle_pre(w, r, filemap, mtd, "", 0, statuscode)
+	fi, err := h.handle_pre(w, r, snap, filemap, mtd, "", 0, statuscode)
 	if err != nil {
 		return err
 	}
@@ -442,10 +503,10 @@ func make_contentbyext(fname string) string {
 	return mime.TypeByExtension(filepath.Ext(fname))
 }
 
-func (h *ZipHandler) send_raw(w http.ResponseWriter, r *http.Request, encodings Encoding, filebyenc map[uint16]int, fname string, statuscode *int) bool {
+func (h *ZipHandler) send_raw(w http.ResponseWriter, r *http.Request, snap *zipSnapshot, encodings Encoding, filebyenc map[uint16]int, fname string, statuscode *int) bool {
 	if encodings&EncodingBrotli != 0 {
 		slog.Debug("brotli encoding supported", "encodings", encodings)
-		switch h.handle_raw(w, r, filebyenc, Brotli, "br", fname, statuscode) {
+		switch h.handle_raw(w, r, snap, filebyenc, Brotli, "br", fname, statuscode) {
 		case ErrNotModified, nil:
 			return true
 		}
@@ -454,7 +515,7 @@ func (h *ZipHandler) send_raw(w http.ResponseWriter, r *http.Request, encodings 
 	}
 	if encodings&EncodingZstd != 0 {
 		slog.Debug("zstd encoding supported", "encodings", encodings)
-		switch h.handle_raw(w, r, filebyenc, Zstd, "zstd", fname, statuscode) {
+		switch h.handle_raw(w, r, snap, filebyenc, Zstd, "zstd", fname, statuscode) {
 		case ErrNotModified, nil:
 			return true
 		}
@@ -462,7 +523,7 @@ func (h *ZipHandler) send_raw(w http.ResponseWriter, r *http.Request, encodings 
 	}
 	if encodings&EncodingGzip != 0 {
 		slog.Debug("gzip encoding supported", "encodings", encodings)
-		switch h.handle_gzip(w, r, filebyenc, statuscode) {
+		switch h.handle_gzip(w, r, snap, filebyenc, statuscode) {
 		case ErrNotModified, nil:
 			return true
 		}
@@ -470,7 +531,7 @@ func (h *ZipHandler) send_raw(w http.ResponseWriter, r *http.Request, encodings 
 		// pass through
 	} else if encodings&EncodingDeflate != 0 {
 		slog.Debug("deflate encoding supported", "encodings", encodings)
-		switch h.handle_raw(w, r, filebyenc, zip.Deflate, "deflate", fname, statuscode) {
+		switch h.handle_raw(w, r, snap, filebyenc, zip.Deflate, "deflate", fname, statuscode) {
 		case ErrNotModified, nil:
 			return true
 		}
@@ -529,18 +590,18 @@ func (h *ZipHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.StatusText(statuscode), headers...)
 		}()
 	}
-	h.rwlock.RLock()
-	defer h.rwlock.RUnlock()
+	snap := h.acquireSnapshot()
+	defer snap.release()
 	fname := h.filename(r)
-	if h.dirredirect && !h.exists(fname) && h.exists(fname+"/"+h.indexname) {
+	if h.dirredirect && !snap.exists(fname) && snap.exists(fname+"/"+h.indexname) {
 		statuscode = http.StatusMovedPermanently
 		slog.Info("directory redirect", "url", r.URL, "fname", fname)
 		w.Header().Set("Location", r.URL.Path+"/")
 		w.WriteHeader(statuscode)
 		return
 	}
-	filebyenc, ok := h.methodmap[fname]
-	if (!ok || len(filebyenc) == 0) && h.supportgzip && h.handle_gz(w, r, fname, &statuscode) {
+	filebyenc, ok := snap.methodmap[fname]
+	if (!ok || len(filebyenc) == 0) && h.supportgzip && h.handle_gz(w, r, snap, fname, &statuscode) {
 		return
 	}
 	if !ok || len(filebyenc) == 0 {
@@ -551,7 +612,7 @@ func (h *ZipHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	encodings := h.accept_encoding(r)
 	slog.Debug("name", "uri", r.URL.Path, "name", fname)
-	if h.send_raw(w, r, encodings, filebyenc, fname, &statuscode) {
+	if h.send_raw(w, r, snap, encodings, filebyenc, fname, &statuscode) {
 		return
 	}
 	// fallback
@@ -567,7 +628,7 @@ func (h *ZipHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "internal server error")
 		return
 	}
-	fi := h.getidx(idx)
+	fi := snap.getidx(idx)
 	if fi == nil {
 		slog.Error("cannot find", "idx", idx)
 		return
@@ -595,7 +656,7 @@ func (h *ZipHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(statuscode)
 		return
 	}
-	if err := h.handle_normal(w, r, filebyenc, fname, &statuscode); err != nil {
+	if err := h.handle_normal(w, r, snap, filebyenc, fname, &statuscode); err != nil {
 		slog.Error("handle normal", "fname", fname, "statuscode", statuscode, "error", err)
 	}
 }
@@ -657,16 +718,16 @@ func (h *ZipHandler) init2(inputs []ZipFile) {
 		}
 	}
 	slog.Info("by method", "count", count)
+	snap := newZipSnapshot(inputs, methodmap)
 	h.rwlock.Lock()
-	defer h.rwlock.Unlock()
-	for _, v := range h.zipfiles {
-		if err := v.Close(); err != nil {
-			slog.Error("close zipfile", "error", err)
-			// pass
-		}
+	old := h.snap
+	h.snap = snap
+	h.rwlock.Unlock()
+	if old != nil {
+		// The old archives close when the last response still reading them
+		// has finished.
+		old.release()
 	}
-	h.zipfiles = inputs
-	h.methodmap = methodmap
 }
 
 func (h *ZipHandler) initialize_memory(input [][]byte) error {
@@ -700,13 +761,15 @@ func (h *ZipHandler) initialize_file(input []string) error {
 	return nil
 }
 
+// Close releases the handler's reference to the current snapshot. When a
+// response still reads from the archives, they are closed when it finishes.
 func (h *ZipHandler) Close() error {
-	for _, v := range h.zipfiles {
-		if v != nil {
-			if err := v.Close(); err != nil {
-				return err
-			}
-		}
+	h.rwlock.Lock()
+	old := h.snap
+	h.snap = nil
+	h.rwlock.Unlock()
+	if old != nil {
+		old.release()
 	}
 	return nil
 }
@@ -804,13 +867,11 @@ func (cmd *WebServer) Execute(args []string) (err error) {
 	init_log()
 	slog.Info("args", "args", args)
 	cmd.handler = ZipHandler{
-		zipfiles:    make([]ZipFile, 0),
 		stripprefix: cmd.StripPrefix,
 		addprefix:   cmd.AddPrefix,
 		indexname:   cmd.IndexFilename,
 		dirredirect: cmd.DirRedirect,
 		supportgzip: cmd.gzipSupport(),
-		methodmap:   make(map[string]map[uint16]int),
 		headers:     make(map[string]string),
 		accesslog:   slog.With("type", "accesslog"),
 	}
@@ -824,7 +885,7 @@ func (cmd *WebServer) Execute(args []string) (err error) {
 		return err
 	}
 	defer cmd.handler.Close()
-	slog.Info("open success", "files", len(cmd.handler.methodmap), "archives", len(files))
+	slog.Info("open success", "files", len(cmd.handler.currentMethodmap()), "archives", len(files))
 	for _, hdr := range cmd.Headers {
 		if kv := strings.SplitN(hdr, ":", 2); len(kv) != 2 {
 			slog.Error("invalid header spec", "header", hdr)

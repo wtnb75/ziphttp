@@ -26,14 +26,19 @@ import (
 	"github.com/jessevdk/go-flags"
 )
 
+// currentSnapshot returns the handler's snapshot for inspection in tests.
+func currentSnapshot(h *ZipHandler) *zipSnapshot {
+	h.rwlock.RLock()
+	defer h.rwlock.RUnlock()
+	return h.snap
+}
+
 func TestStored(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
-		zipfiles:    nil,
 		stripprefix: "",
 		addprefix:   "",
 		indexname:   "index.html",
-		methodmap:   make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Error("initialize", err)
@@ -115,11 +120,9 @@ func TestZipFileFile(t *testing.T) {
 func TestDeflate(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
-		zipfiles:    nil,
 		stripprefix: "",
 		addprefix:   "",
 		indexname:   "index.html",
-		methodmap:   make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Error("initialize", err)
@@ -163,11 +166,9 @@ func TestDeflate(t *testing.T) {
 func TestIndex(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
-		zipfiles:    nil,
 		stripprefix: "",
 		addprefix:   "",
 		indexname:   "512b.txt",
-		methodmap:   make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Error("initialize", err)
@@ -188,11 +189,9 @@ func TestIndex(t *testing.T) {
 func TestNotFound(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
-		zipfiles:    nil,
 		stripprefix: "",
 		addprefix:   "",
 		indexname:   "index.html",
-		methodmap:   make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Error("initialize", err)
@@ -431,7 +430,6 @@ func TestQZeroEncodingNotSent(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Fatal("initialize", err)
@@ -522,9 +520,9 @@ func TestDirectoryRedirect(t *testing.T) {
 	hdl := ZipHandler{
 		indexname:   "index.html",
 		dirredirect: true,
-		methodmap: map[string]map[uint16]int{
+		snap: newZipSnapshot(nil, map[string]map[uint16]int{
 			"dir/index.html": {zip.Store: 0},
-		},
+		}),
 	}
 	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/dir", bytes.NewBuffer([]byte{}))
 	got := httptest.NewRecorder()
@@ -541,7 +539,6 @@ func TestHeaderInjection(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
 		headers: map[string]string{
 			"X-Test": "ok",
 		},
@@ -566,7 +563,6 @@ func TestGzipSuffixRequest(t *testing.T) {
 	hdl := ZipHandler{
 		indexname:   "index.html",
 		supportgzip: true,
-		methodmap:   make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Fatal("initialize", err)
@@ -601,7 +597,6 @@ func TestGzipSuffixDisabled(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Fatal("initialize", err)
@@ -644,7 +639,6 @@ func TestGzipSuffixRealEntryPreferred(t *testing.T) {
 	hdl := ZipHandler{
 		indexname:   "index.html",
 		supportgzip: true,
-		methodmap:   make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{makeGzipSuffixZip(t)}); err != nil {
 		t.Fatal("initialize", err)
@@ -669,7 +663,6 @@ func TestGzipSuffixConditional(t *testing.T) {
 	hdl := ZipHandler{
 		indexname:   "index.html",
 		supportgzip: true,
-		methodmap:   make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Fatal("initialize", err)
@@ -718,7 +711,6 @@ func TestGzipSuffixContentLengthAndHeaders(t *testing.T) {
 	hdl := ZipHandler{
 		indexname:   "index.html",
 		supportgzip: true,
-		methodmap:   make(map[string]map[uint16]int),
 		headers:     map[string]string{"X-Test": "ok"},
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
@@ -742,21 +734,22 @@ func TestHandleGzNotApplicableAndMissingIndex(t *testing.T) {
 	t.Parallel()
 	h := ZipHandler{
 		supportgzip: true,
-		methodmap: map[string]map[uint16]int{
+		snap: newZipSnapshot(nil, map[string]map[uint16]int{
 			"only-store.txt": {zip.Store: 0},
 			"bad":            {zip.Deflate: 99},
-		},
+		}),
 	}
 	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/x", bytes.NewBuffer([]byte{}))
 	status := http.StatusOK
-	if h.handle_gz(httptest.NewRecorder(), req, "plain.txt", &status) {
+	snap := currentSnapshot(&h)
+	if h.handle_gz(httptest.NewRecorder(), req, snap, "plain.txt", &status) {
 		t.Error("plain.txt must not be handled")
 	}
-	if h.handle_gz(httptest.NewRecorder(), req, "only-store.txt.gz", &status) {
+	if h.handle_gz(httptest.NewRecorder(), req, snap, "only-store.txt.gz", &status) {
 		t.Error("store entry must not be handled")
 	}
 	w := httptest.NewRecorder()
-	if !h.handle_gz(w, req, "bad.gz", &status) {
+	if !h.handle_gz(w, req, snap, "bad.gz", &status) {
 		t.Error("bad.gz must be handled")
 	}
 	if status != http.StatusInternalServerError {
@@ -859,18 +852,18 @@ func TestNotModifiedByETag(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Error("initialize", err)
 		return
 	}
-	idx, ok := hdl.methodmap["512b.txt"][zip.Store]
+	snap := currentSnapshot(&hdl)
+	idx, ok := snap.methodmap["512b.txt"][zip.Store]
 	if !ok {
 		t.Error("missing entry", "512b.txt")
 		return
 	}
-	fi := hdl.getidx(idx)
+	fi := snap.getidx(idx)
 	if fi == nil {
 		t.Error("missing file by index", idx)
 		return
@@ -906,16 +899,16 @@ func TestNotModifiedByETagVariants(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Fatal("initialize", err)
 	}
-	idx, ok := hdl.methodmap["512b.txt"][zip.Store]
+	snap := currentSnapshot(&hdl)
+	idx, ok := snap.methodmap["512b.txt"][zip.Store]
 	if !ok {
 		t.Fatal("missing entry", "512b.txt")
 	}
-	fi := hdl.getidx(idx)
+	fi := snap.getidx(idx)
 	if fi == nil {
 		t.Fatal("missing file by index", idx)
 	}
@@ -950,16 +943,16 @@ func TestETagFormat(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Fatal("initialize", err)
 	}
-	idx, ok := hdl.methodmap["512b.txt"][zip.Store]
+	snap := currentSnapshot(&hdl)
+	idx, ok := snap.methodmap["512b.txt"][zip.Store]
 	if !ok {
 		t.Fatal("missing entry", "512b.txt")
 	}
-	fi := hdl.getidx(idx)
+	fi := snap.getidx(idx)
 	if fi == nil {
 		t.Fatal("missing file by index", idx)
 	}
@@ -979,7 +972,6 @@ func TestVaryAcceptEncoding(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Fatal("initialize", err)
@@ -1020,13 +1012,13 @@ func TestVaryAcceptEncoding(t *testing.T) {
 func TestHandlePreInternalErrorByInvalidIndex(t *testing.T) {
 	t.Parallel()
 	h := ZipHandler{
-		zipfiles: nil,
-		headers:  map[string]string{},
+		snap:    newZipSnapshot(nil, nil),
+		headers: map[string]string{},
 	}
 	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/x", bytes.NewBuffer([]byte{}))
 	w := httptest.NewRecorder()
 	status := http.StatusOK
-	_, err := h.handle_pre(w, req, map[uint16]int{zip.Store: 0}, zip.Store, "", 0, &status)
+	_, err := h.handle_pre(w, req, currentSnapshot(&h), map[uint16]int{zip.Store: 0}, zip.Store, "", 0, &status)
 	if err == nil {
 		t.Error("expected error")
 	}
@@ -1035,14 +1027,12 @@ func TestHandlePreInternalErrorByInvalidIndex(t *testing.T) {
 func TestInitializeFile(t *testing.T) {
 	t.Parallel()
 	zipname := prepare_testzip(t)
-	h := ZipHandler{
-		methodmap: make(map[string]map[uint16]int),
-	}
+	h := ZipHandler{}
 	if err := h.initialize_file([]string{zipname}); err != nil {
 		t.Error("initialize_file", err)
 		return
 	}
-	if len(h.methodmap) == 0 {
+	if len(h.currentMethodmap()) == 0 {
 		t.Error("methodmap is empty")
 	}
 	if err := h.Close(); err != nil {
@@ -1063,9 +1053,7 @@ func TestReload(t *testing.T) {
 
 	cmd := WebServer{
 		InMemory: false,
-		handler: ZipHandler{
-			methodmap: make(map[string]map[uint16]int),
-		},
+		handler:  ZipHandler{},
 	}
 	if err := cmd.handler.initialize([]string{zipname}, false); err != nil {
 		t.Error("initialize", err)
@@ -1075,8 +1063,8 @@ func TestReload(t *testing.T) {
 	if err := cmd.Reload(); err != nil {
 		t.Error("reload", err)
 	}
-	if _, ok := cmd.handler.methodmap[filepath.Base("512b.txt")]; !ok {
-		if _, ok2 := cmd.handler.methodmap["512b.txt"]; !ok2 {
+	if _, ok := cmd.handler.currentMethodmap()[filepath.Base("512b.txt")]; !ok {
+		if _, ok2 := cmd.handler.currentMethodmap()["512b.txt"]; !ok2 {
 			t.Error("expected 512b.txt after reload")
 		}
 	}
@@ -1086,7 +1074,6 @@ func TestDeflateRawResponse(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Error("initialize", err)
@@ -1108,7 +1095,6 @@ func TestZstdFallbackToNormal(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{testzip}); err != nil {
 		t.Error("initialize", err)
@@ -1158,7 +1144,6 @@ func TestServeHTTPUnsupportedMethodReturns500(t *testing.T) {
 	archive := makeRawEntryZip(t, "unsupported.lzma", Lzma, []byte("not decodable"))
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{archive}); err != nil {
 		t.Fatal("initialize", err)
@@ -1186,7 +1171,6 @@ func TestServeHTTPRawReadFailureReturns500(t *testing.T) {
 	archive[0] = 'X'
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: make(map[string]map[uint16]int),
 	}
 	if err := hdl.initialize_memory([][]byte{archive}); err != nil {
 		t.Fatal("initialize", err)
@@ -1247,7 +1231,6 @@ func TestServeHTTPZstdEntry(t *testing.T) {
 			t.Parallel()
 			hdl := ZipHandler{
 				indexname: "index.html",
-				methodmap: make(map[string]map[uint16]int),
 			}
 			if err := hdl.initialize_memory([][]byte{archive}); err != nil {
 				t.Fatal("initialize", err)
@@ -1273,9 +1256,9 @@ func TestServeHTTPNotFoundByEmptyMethodMap(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
 		indexname: "index.html",
-		methodmap: map[string]map[uint16]int{
+		snap: newZipSnapshot(nil, map[string]map[uint16]int{
 			"broken.txt": {},
-		},
+		}),
 	}
 	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/broken.txt", bytes.NewBuffer([]byte{}))
 	got := httptest.NewRecorder()
@@ -1291,19 +1274,19 @@ func TestServeHTTPNotFoundByEmptyMethodMap(t *testing.T) {
 func TestInitializeInMemory(t *testing.T) {
 	t.Parallel()
 	zipname := prepare_testzip(t)
-	h := ZipHandler{methodmap: make(map[string]map[uint16]int)}
+	h := ZipHandler{}
 	if err := h.initialize([]string{zipname}, true); err != nil {
 		t.Error("initialize in-memory", err)
 		return
 	}
-	if len(h.methodmap) == 0 {
+	if len(h.currentMethodmap()) == 0 {
 		t.Error("empty methodmap")
 	}
 }
 
 func TestInitializeInMemoryMissingFile(t *testing.T) {
 	t.Parallel()
-	h := ZipHandler{methodmap: make(map[string]map[uint16]int)}
+	h := ZipHandler{}
 	if err := h.initialize([]string{"/no/such/archive.zip"}, true); err == nil {
 		t.Error("expected error for a missing archive")
 	}
@@ -1322,7 +1305,7 @@ func TestReadArchiveBytesErrors(t *testing.T) {
 
 func initTestHandler(t *testing.T, path string, inmemory bool) *ZipHandler {
 	t.Helper()
-	h := &ZipHandler{methodmap: make(map[string]map[uint16]int), indexname: "index.html"}
+	h := &ZipHandler{indexname: "index.html"}
 	if err := h.initialize([]string{path}, inmemory); err != nil {
 		t.Fatal("initialize", err)
 	}
@@ -1412,8 +1395,8 @@ func TestInMemoryServeEmptyZip(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			h := initTestHandler(t, path, inmemory)
-			if len(h.methodmap) != 0 {
-				t.Errorf("methodmap length = %d, want 0", len(h.methodmap))
+			if len(h.currentMethodmap()) != 0 {
+				t.Errorf("methodmap length = %d, want 0", len(h.currentMethodmap()))
 			}
 		})
 	}
@@ -1468,8 +1451,8 @@ func TestInMemoryServeZip64(t *testing.T) {
 		t.Fatal("close zip", err)
 	}
 	h := initTestHandler(t, writeTempArchive(t, buf.Bytes()), true)
-	if len(h.methodmap) != entryCount {
-		t.Errorf("methodmap length = %d, want %d", len(h.methodmap), entryCount)
+	if len(h.currentMethodmap()) != entryCount {
+		t.Errorf("methodmap length = %d, want %d", len(h.currentMethodmap()), entryCount)
 	}
 	assertEntryServed(t, h, "f65535.txt", []byte("last"))
 }
@@ -1484,7 +1467,7 @@ func TestReloadError(t *testing.T) {
 	globalOption.Self = false
 	globalOption.Archive = flags.Filename("/not/found/archive.zip")
 
-	cmd := WebServer{handler: ZipHandler{methodmap: make(map[string]map[uint16]int)}}
+	cmd := WebServer{handler: ZipHandler{}}
 	if err := cmd.Reload(); err == nil {
 		t.Error("expected reload error")
 	}
@@ -1529,7 +1512,7 @@ func TestMultipleArchiveInitializeAndServe(t *testing.T) {
 	}
 
 	baseZip := prepare_testzip(t)
-	h := ZipHandler{methodmap: make(map[string]map[uint16]int), indexname: "index.html"}
+	h := ZipHandler{indexname: "index.html"}
 	if err = h.initialize_file([]string{baseZip, customZip}); err != nil {
 		t.Error("initialize_file", err)
 		return
@@ -2091,7 +2074,7 @@ func TestInitializeFilePartialFailureClosesOpenedFiles(t *testing.T) {
 	}
 	missing := filepath.Join(dir, "does-not-exist.zip")
 
-	h := ZipHandler{methodmap: make(map[string]map[uint16]int)}
+	h := ZipHandler{}
 
 	before := openFDCount(t)
 	if err := h.initialize_file([]string{zip1, missing}); err == nil {
@@ -2113,7 +2096,7 @@ func TestStartAutoReloadAddError(t *testing.T) {
 	globalOption.Self = false
 	globalOption.Archive = flags.Filename("/not/found/archive-for-watch.zip")
 
-	cmd := WebServer{handler: ZipHandler{methodmap: make(map[string]map[uint16]int)}}
+	cmd := WebServer{handler: ZipHandler{}}
 	wt, err := cmd.startAutoReload()
 	if err == nil {
 		t.Error("expected error when the watch target does not exist")
@@ -2129,7 +2112,10 @@ func waitForMethod(t *testing.T, h *ZipHandler, name string, timeout time.Durati
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		h.rwlock.RLock()
-		_, ok := h.methodmap[name]
+		ok := false
+		if h.snap != nil {
+			_, ok = h.snap.methodmap[name]
+		}
 		h.rwlock.RUnlock()
 		if ok {
 			return
@@ -2155,7 +2141,7 @@ func TestAutoReloadLoopSurvivesAtomicRename(t *testing.T) {
 	globalOption.Self = false
 	globalOption.Archive = flags.Filename(zipPath)
 
-	cmd := WebServer{handler: ZipHandler{methodmap: make(map[string]map[uint16]int)}}
+	cmd := WebServer{handler: ZipHandler{}}
 	if err := cmd.handler.initialize([]string{zipPath}, false); err != nil {
 		t.Fatal("initial initialize", err)
 	}
@@ -2205,7 +2191,7 @@ func TestAutoReloadLoopInPlaceWrite(t *testing.T) {
 	globalOption.Self = false
 	globalOption.Archive = flags.Filename(zipPath)
 
-	cmd := WebServer{handler: ZipHandler{methodmap: make(map[string]map[uint16]int)}}
+	cmd := WebServer{handler: ZipHandler{}}
 	if err := cmd.handler.initialize([]string{zipPath}, false); err != nil {
 		t.Fatal("initial initialize", err)
 	}
@@ -2275,10 +2261,211 @@ func TestInit2SkipsNilFileDuringIntegrityCheck(t *testing.T) {
 	// check's second pass resolves index 1 to a nil *zip.File.
 	h.init2([]ZipFile{zf})
 
-	if len(h.zipfiles) != 1 {
+	if len(h.snap.zipfiles) != 1 {
 		t.Error("zipfiles not set")
 	}
-	if len(h.methodmap) != zf.Files() {
-		t.Error("methodmap size", len(h.methodmap), "!=", zf.Files())
+	if len(h.snap.methodmap) != zf.Files() {
+		t.Error("methodmap size", len(h.snap.methodmap), "!=", zf.Files())
+	}
+}
+
+// closeRecorder wraps a ZipFile and records when Close is called.
+type closeRecorder struct {
+	inner  ZipFile
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newCloseRecorder(inner ZipFile) *closeRecorder {
+	return &closeRecorder{inner: inner, closed: make(chan struct{})}
+}
+
+func (z *closeRecorder) File(idx int) *zip.File            { return z.inner.File(idx) }
+func (z *closeRecorder) Open(name string) (fs.File, error) { return z.inner.Open(name) }
+func (z *closeRecorder) Files() int                        { return z.inner.Files() }
+func (z *closeRecorder) Close() error {
+	z.once.Do(func() { close(z.closed) })
+	return z.inner.Close()
+}
+
+// blockingResponseWriter holds the first body Write until release is closed,
+// so a response stays in flight while the test reloads the handler.
+type blockingResponseWriter struct {
+	header  http.Header
+	entered chan struct{}
+	release chan struct{}
+	buf     bytes.Buffer
+	once    sync.Once
+}
+
+func newBlockingResponseWriter() *blockingResponseWriter {
+	return &blockingResponseWriter{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (w *blockingResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *blockingResponseWriter) WriteHeader(int) {}
+
+func (w *blockingResponseWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return w.buf.Write(p)
+}
+
+func TestReloadWhileResponseBlocked(t *testing.T) {
+	t.Parallel()
+	oldZip := buildStoredZip(t, "", rawZipEntry{name: "old.txt", content: []byte("old archive body")})
+	newZip := buildStoredZip(t, "", rawZipEntry{name: "new.txt", content: []byte("new archive body")})
+
+	oldFile, err := NewZipFileBytes(oldZip)
+	if err != nil {
+		t.Fatal("NewZipFileBytes old", err)
+	}
+	oldZipFile := newCloseRecorder(oldFile)
+	newFile, err := NewZipFileBytes(newZip)
+	if err != nil {
+		t.Fatal("NewZipFileBytes new", err)
+	}
+	newZipFile := newCloseRecorder(newFile)
+
+	h := &ZipHandler{indexname: "index.html"}
+	h.init2([]ZipFile{oldZipFile})
+
+	w := newBlockingResponseWriter()
+	handlerDone := make(chan struct{})
+	go func() {
+		defer close(handlerDone)
+		req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/old.txt", bytes.NewBuffer(nil))
+		h.ServeHTTP(w, req)
+	}()
+	select {
+	case <-w.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("response body did not start")
+	}
+
+	reloadDone := make(chan struct{})
+	go func() {
+		defer close(reloadDone)
+		h.init2([]ZipFile{newZipFile})
+	}()
+	select {
+	case <-reloadDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reload blocked on the in-flight response")
+	}
+
+	select {
+	case <-oldZipFile.closed:
+		t.Fatal("old archive closed while the response still reads it")
+	default:
+	}
+
+	// A request after the reload is served from the new archive.
+	got := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/new.txt", bytes.NewBuffer(nil))
+	h.ServeHTTP(got, req)
+	if got.Code != http.StatusOK {
+		t.Fatalf("status after reload = %d, want 200", got.Code)
+	}
+	if body := got.Body.String(); body != "new archive body" {
+		t.Errorf("body after reload = %q, want %q", body, "new archive body")
+	}
+
+	close(w.release)
+	select {
+	case <-handlerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked response did not finish")
+	}
+	if body := w.buf.String(); body != "old archive body" {
+		t.Errorf("blocked response body = %q, want %q", body, "old archive body")
+	}
+	select {
+	case <-oldZipFile.closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old archive was not closed after the last response finished")
+	}
+}
+
+func TestReloadReturnsWhileClientIsBlocked(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "archive.zip")
+	bigContent := bytes.Repeat([]byte("A"), bigZipSize)
+	if err := createSimpleZip(archive, "big.bin", bigContent); err != nil {
+		t.Fatal("create initial zip", err)
+	}
+	setWebServerArchive(t, archive)
+	sigs := injectSignals(t)
+	cmd := &WebServer{WriteTimeout: 30 * time.Second}
+	addr, done := startWebServer(t, cmd)
+	t.Cleanup(func() {
+		sigs <- syscall.SIGTERM
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("Execute did not return after SIGTERM")
+		}
+	})
+
+	resp, conn := startBlockedResponse(t, addr, "/big.bin")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if resp.ContentLength != int64(len(bigContent)) {
+		t.Fatalf("Content-Length = %d, want %d", resp.ContentLength, len(bigContent))
+	}
+
+	// Replace the archive file with a new one while the response is blocked.
+	next := filepath.Join(dir, "next.zip")
+	if err := createSimpleZip(next, "new.txt", []byte("new archive content")); err != nil {
+		t.Fatal("create next zip", err)
+	}
+	if err := os.Rename(next, archive); err != nil {
+		t.Fatal("replace archive", err)
+	}
+
+	reloadDone := make(chan error, 1)
+	go func() { reloadDone <- cmd.Reload() }()
+	select {
+	case err := <-reloadDone:
+		if err != nil {
+			t.Fatalf("Reload: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Reload blocked on the blocked client")
+	}
+
+	resp2, err := http.Get("http://" + addr + "/new.txt")
+	if err != nil {
+		t.Fatalf("GET new.txt: %v", err)
+	}
+	body2, err := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if err != nil {
+		t.Fatalf("read new.txt: %v", err)
+	}
+	if resp2.StatusCode != http.StatusOK || string(body2) != "new archive content" {
+		t.Errorf("new archive response = %d %q, want 200 %q", resp2.StatusCode, body2, "new archive content")
+	}
+
+	// The blocked response still delivers the old archive's body in full.
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(1 << 20)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		t.Fatal("set read deadline", err)
+	}
+	got := make([]byte, len(bigContent))
+	if _, err := io.ReadFull(resp.Body, got); err != nil {
+		t.Fatalf("read blocked response body: %v", err)
+	}
+	if !bytes.Equal(got, bigContent) {
+		t.Error("blocked response body differs from the old archive content")
 	}
 }
