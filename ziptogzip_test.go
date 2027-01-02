@@ -643,6 +643,184 @@ func createRawMethodZip(path string, method uint16, name string, raw []byte) err
 	return zw.Close()
 }
 
+func TestSafeOutputPathInvalidNames(t *testing.T) {
+	base := t.TempDir()
+	tests := []struct {
+		name    string
+		baseDir string
+		target  string
+	}{
+		{name: "empty", baseDir: base, target: ""},
+		{name: "dot", baseDir: base, target: "."},
+		{name: "dotdot", baseDir: base, target: ".."},
+		{name: "missing base", baseDir: filepath.Join(base, "missing"), target: "a.txt"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := safeOutputPath(tc.baseDir, tc.target); err == nil {
+				t.Errorf("safeOutputPath(%q, %q) succeeded, want error", tc.baseDir, tc.target)
+			}
+		})
+	}
+}
+
+func TestZiptoGzipExecuteTarOpenFailure(t *testing.T) {
+	setZiptoGzipArchive(t, prepare_testzip(t))
+	cmd := ZiptoGzip{All: true, Tar: filepath.Join(t.TempDir(), "missing", "out.tar"), TarFormat: "GNU"}
+	if err := cmd.Execute(nil); err == nil {
+		t.Fatal("expected an error when the tar destination cannot be created")
+	}
+}
+
+func setZiptoGzipArchive(t *testing.T, zipname string) {
+	t.Helper()
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	t.Cleanup(func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	})
+	globalOption.Self = false
+	globalOption.Archive = flags.Filename(zipname)
+}
+
+func makeDeflateZip(t *testing.T, path string, entries map[string][]byte) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal("create zip", err)
+	}
+	zw := zip.NewWriter(f)
+	for name, content := range entries {
+		w, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: time.Unix(1, 0)})
+		if err != nil {
+			t.Fatal("create header", name, err)
+		}
+		if _, err := w.Write(content); err != nil {
+			t.Fatal("write", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close writer", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal("close file", err)
+	}
+}
+
+func TestZiptoGzipExecuteTarHeaderFailure(t *testing.T) {
+	td := t.TempDir()
+	zipname := filepath.Join(td, "long.zip")
+	makeDeflateZip(t, zipname, map[string][]byte{
+		strings.Repeat("a", 120) + ".txt": []byte("long name"),
+	})
+	setZiptoGzipArchive(t, zipname)
+	cmd := ZiptoGzip{All: true, Tar: filepath.Join(t.TempDir(), "out.tar"), TarFormat: "USTAR"}
+	if err := cmd.Execute(nil); err == nil {
+		t.Fatal("expected an error for a name that USTAR cannot encode")
+	}
+}
+
+func TestZiptoGzipExecuteFileOutputErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		entries map[string][]byte
+		setup   func(t *testing.T, dir string)
+	}{
+		{
+			name:    "mkdir blocked by file",
+			entries: map[string][]byte{"blocker/a.txt": []byte("a")},
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, "blocker"), []byte("x"), 0o600); err != nil {
+					t.Fatal("write blocker", err)
+				}
+			},
+		},
+		{
+			name:    "open file blocked by directory",
+			entries: map[string][]byte{"blocked.txt": []byte("b")},
+			setup: func(t *testing.T, dir string) {
+				if err := os.Mkdir(filepath.Join(dir, "blocked.txt.gz"), 0o755); err != nil {
+					t.Fatal("mkdir blocked", err)
+				}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			td := t.TempDir()
+			zipname := filepath.Join(td, "input.zip")
+			makeDeflateZip(t, zipname, tc.entries)
+			outdir := t.TempDir()
+			tc.setup(t, outdir)
+			setZiptoGzipArchive(t, zipname)
+			oldwd, err := os.Getwd()
+			if err != nil {
+				t.Fatal("getwd", err)
+			}
+			defer func() { _ = os.Chdir(oldwd) }()
+			if err := os.Chdir(outdir); err != nil {
+				t.Fatal("chdir", err)
+			}
+			cmd := ZiptoGzip{All: true}
+			if err := cmd.Execute(nil); err == nil {
+				t.Fatal("expected Execute to fail")
+			}
+		})
+	}
+}
+
+func TestZiptoGzipExecuteCopyError(t *testing.T) {
+	td := t.TempDir()
+	zipname := filepath.Join(td, "unsupported.zip")
+	if err := createRawMethodZip(zipname, 9999, "raw.bin", []byte("data")); err != nil {
+		t.Fatal("create raw zip", err)
+	}
+	setZiptoGzipArchive(t, zipname)
+
+	t.Run("file output", func(t *testing.T) {
+		outdir := t.TempDir()
+		oldwd, err := os.Getwd()
+		if err != nil {
+			t.Fatal("getwd", err)
+		}
+		defer func() { _ = os.Chdir(oldwd) }()
+		if err := os.Chdir(outdir); err != nil {
+			t.Fatal("chdir", err)
+		}
+		cmd := ZiptoGzip{All: true}
+		if err := cmd.Execute(nil); err == nil {
+			t.Fatal("expected an error for an unsupported method entry")
+		}
+	})
+	t.Run("tar output", func(t *testing.T) {
+		cmd := ZiptoGzip{All: true, Tar: filepath.Join(t.TempDir(), "out.tar"), TarFormat: "GNU"}
+		if err := cmd.Execute(nil); err == nil {
+			t.Fatal("expected an error for an unsupported method entry")
+		}
+	})
+}
+
+func TestZiptoGzipExecuteGetwdError(t *testing.T) {
+	oldwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal("getwd", err)
+	}
+	defer func() { _ = os.Chdir(oldwd) }()
+	td := t.TempDir()
+	if err := os.Chdir(td); err != nil {
+		t.Fatal("chdir", err)
+	}
+	if err := os.Remove(td); err != nil {
+		t.Fatal("remove cwd", err)
+	}
+	setZiptoGzipArchive(t, filepath.Join(oldwd, "unused.zip"))
+	cmd := ZiptoGzip{All: true}
+	if err := cmd.Execute(nil); err == nil {
+		t.Fatal("expected Getwd to fail in a removed directory")
+	}
+}
+
 func TestZiptoGzipEnvArchiveInput(t *testing.T) {
 	fname := filepath.Join(t.TempDir(), "env.zip")
 	writeSortTestZip(t, fname, []zipSortTestEntry{

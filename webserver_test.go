@@ -3272,6 +3272,196 @@ func TestServeHTTP_AccessLogDisallowedMethod(t *testing.T) {
 	}
 }
 
+type closeErrZipFile struct {
+	err    error
+	called bool
+}
+
+func (z *closeErrZipFile) File(int) *zip.File           { return nil }
+func (z *closeErrZipFile) Open(string) (fs.File, error) { return nil, fs.ErrNotExist }
+func (z *closeErrZipFile) Files() int                   { return 0 }
+func (z *closeErrZipFile) Close() error {
+	z.called = true
+	return z.err
+}
+
+type failingResponseWriter struct {
+	header http.Header
+}
+
+func (w *failingResponseWriter) Header() http.Header       { return w.header }
+func (w *failingResponseWriter) WriteHeader(int)           {}
+func (w *failingResponseWriter) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func TestWebServerHandlerNilState(t *testing.T) {
+	t.Parallel()
+	h := &ZipHandler{}
+	snap := h.acquireSnapshot()
+	if snap == nil {
+		t.Fatal("acquireSnapshot returned nil")
+	}
+	snap.release()
+	if got := h.currentMethodmap(); got != nil {
+		t.Errorf("currentMethodmap = %v, want nil", got)
+	}
+}
+
+func TestNewZipFileBytesError(t *testing.T) {
+	t.Parallel()
+	if _, err := NewZipFileBytes([]byte("not a zip")); err == nil {
+		t.Error("expected NewZipFileBytes to reject invalid input")
+	}
+	h := &ZipHandler{}
+	if err := h.initialize_memory([][]byte{[]byte("not a zip")}); err == nil {
+		t.Error("expected initialize_memory to reject invalid archive bytes")
+	}
+}
+
+func TestZipSnapshotReleaseNilAndCloseError(t *testing.T) {
+	t.Parallel()
+	want := errors.New("close failed")
+	fake := &closeErrZipFile{err: want}
+	snap := newZipSnapshot([]ZipFile{nil, fake}, map[string]map[uint16]int{})
+	snap.release()
+	if !fake.called {
+		t.Error("release did not close the archive")
+	}
+}
+
+func TestAcceptEncodingEmptyToken(t *testing.T) {
+	t.Parallel()
+	h := &ZipHandler{}
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/", nil)
+	req.Header.Set("Accept-Encoding", " , gzip")
+	if got := h.accept_encoding(req); got&EncodingGzip == 0 {
+		t.Errorf("accept_encoding = %v, want gzip", got)
+	}
+}
+
+func TestAddVaryExistingToken(t *testing.T) {
+	t.Parallel()
+	hdr := http.Header{}
+	hdr.Add("Vary", "Origin, Accept-Encoding")
+	addVary(hdr, "Accept-Encoding")
+	values := hdr.Values("Vary")
+	if len(values) != 1 || values[0] != "Origin, Accept-Encoding" {
+		t.Errorf("Vary = %v, want the existing header unchanged", values)
+	}
+}
+
+func TestInit2SkipsSuspiciousDirectoryAndDuplicate(t *testing.T) {
+	t.Parallel()
+	build := func() []byte {
+		buf := &bytes.Buffer{}
+		zw := zip.NewWriter(buf)
+		dirh := &zip.FileHeader{Name: "sub/", Method: zip.Store}
+		dirh.SetMode(os.ModeDir | 0o755)
+		if _, err := zw.CreateHeader(dirh); err != nil {
+			t.Fatal("create dir", err)
+		}
+		for _, e := range []struct{ name, body string }{
+			{"../evil.txt", "evil"},
+			{"a.txt", "AAAA"},
+		} {
+			fw, err := zw.CreateHeader(&zip.FileHeader{Name: e.name, Method: zip.Store, Modified: time.Unix(100, 0)})
+			if err != nil {
+				t.Fatal("create", e.name, err)
+			}
+			if _, err := fw.Write([]byte(e.body)); err != nil {
+				t.Fatal("write", e.name, err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal("close zip", err)
+		}
+		return buf.Bytes()
+	}
+	h := &ZipHandler{}
+	if err := h.initialize_memory([][]byte{build(), build()}); err != nil {
+		t.Fatalf("initialize_memory: %v", err)
+	}
+	mm := h.currentMethodmap()
+	if _, ok := mm["a.txt"]; !ok {
+		t.Error("a.txt was not indexed")
+	}
+	if _, ok := mm["../evil.txt"]; ok {
+		t.Error("suspicious entry was indexed")
+	}
+	if _, ok := mm["sub/"]; ok {
+		t.Error("directory entry was indexed")
+	}
+}
+
+func TestSendRawBrotliConditional(t *testing.T) {
+	t.Parallel()
+	zipdata := makeRawEntryZip(t, "x.txt", Brotli, []byte("raw"))
+	h := &ZipHandler{indexname: "index.html"}
+	if err := h.initialize_memory([][]byte{zipdata}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/x.txt", nil)
+	req.Header.Set("Accept-Encoding", "br")
+	req.Header.Set("If-None-Match", "*")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotModified {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusNotModified)
+	}
+}
+
+func TestHandlerWriteFailureBranches(t *testing.T) {
+	t.Parallel()
+	zipdata := makeRawZip(t,
+		testRawZipEntry{name: "x.txt", method: zip.Deflate, content: []byte("raw"), crc32: crc32.ChecksumIEEE([]byte("raw"))},
+		testRawZipEntry{name: "y.txt", method: Brotli, content: []byte("raw"), crc32: crc32.ChecksumIEEE([]byte("raw"))},
+	)
+	h := &ZipHandler{indexname: "index.html"}
+	if err := h.initialize_memory([][]byte{zipdata}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	snap := currentSnapshot(h)
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/x.txt", nil)
+	status := http.StatusOK
+
+	t.Run("handle_gzip copy error", func(t *testing.T) {
+		w := &failingResponseWriter{header: make(http.Header)}
+		if err := h.handle_gzip(w, req, snap, snap.methodmap["x.txt"], &status); err != nil {
+			t.Errorf("handle_gzip = %v, want nil after logging the copy error", err)
+		}
+	})
+	t.Run("handle_raw copy error", func(t *testing.T) {
+		w := &failingResponseWriter{header: make(http.Header)}
+		if err := h.handle_raw(w, req, snap, snap.methodmap["y.txt"], Brotli, "br", "y.txt", &status); err != nil {
+			t.Errorf("handle_raw = %v, want nil after logging the copy error", err)
+		}
+	})
+	t.Run("handle_gz copy error", func(t *testing.T) {
+		w := &failingResponseWriter{header: make(http.Header)}
+		if !h.handle_gz(w, req, snap, "x.txt.gz", &status) {
+			t.Error("handle_gz did not handle the .gz URL")
+		}
+	})
+	t.Run("handle_normal missing representative", func(t *testing.T) {
+		w := &failingResponseWriter{header: make(http.Header)}
+		if err := h.handle_normal(w, req, snap, nil, "missing.txt", &status); err == nil {
+			t.Error("expected an error for a missing representative entry")
+		}
+	})
+}
+
+func TestReadArchiveBytesFromReadError(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	fp, err := os.Open(dir)
+	if err != nil {
+		t.Fatal("open dir", err)
+	}
+	defer fp.Close()
+	if _, err := readArchiveBytesFrom(fp, dir, 0); err == nil {
+		t.Error("expected a read error when reading a directory")
+	}
+}
+
 func TestServeHTTP_GetHeadUnchanged(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{indexname: "index.html", supportgzip: true}

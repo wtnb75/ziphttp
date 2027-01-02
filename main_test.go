@@ -2,6 +2,8 @@ package main
 
 import (
 	"io"
+	"log"
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
@@ -28,6 +30,80 @@ func TestSelf(t *testing.T) {
 	globalOption.Self = true
 	if archiveFilename() == "hello.zip" {
 		t.Error("hello.zip(false)")
+	}
+}
+
+func TestInitLogQuietAndJSON(t *testing.T) {
+	old := globalOption
+	oldDefault := slog.Default()
+	oldLogWriter := log.Writer()
+	oldLogFlags := log.Flags()
+	oldLevel := slog.SetLogLoggerLevel(slog.LevelInfo)
+	oldStderr := os.Stderr
+	stderrFile, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal("create temp stderr", err)
+	}
+	os.Stderr = stderrFile
+	log.SetOutput(stderrFile)
+	t.Cleanup(func() {
+		os.Stderr = oldStderr
+		_ = stderrFile.Close()
+		globalOption = old
+		slog.SetDefault(oldDefault)
+		slog.SetLogLoggerLevel(oldLevel)
+		log.SetOutput(oldLogWriter)
+		log.SetFlags(oldLogFlags)
+	})
+	readStderr := func() string {
+		t.Helper()
+		b, err := os.ReadFile(stderrFile.Name())
+		if err != nil {
+			t.Fatal("read stderr", err)
+		}
+		return string(b)
+	}
+	truncateStderr := func() {
+		t.Helper()
+		if err := stderrFile.Truncate(0); err != nil {
+			t.Fatal("truncate stderr", err)
+		}
+		if _, err := stderrFile.Seek(0, io.SeekStart); err != nil {
+			t.Fatal("seek stderr", err)
+		}
+	}
+
+	globalOption.Quiet = true
+	globalOption.Verbose = false
+	globalOption.JsonLog = false
+	init_log()
+	slog.Info("quiet-info")
+	slog.Warn("quiet-warn")
+	out := readStderr()
+	if strings.Contains(out, "quiet-info") {
+		t.Errorf("quiet log emitted info: %q", out)
+	}
+	if !strings.Contains(out, "quiet-warn") {
+		t.Errorf("quiet log dropped warn: %q", out)
+	}
+	if strings.HasPrefix(strings.TrimSpace(out), "{") {
+		t.Errorf("json_log=false produced JSON: %q", out)
+	}
+
+	truncateStderr()
+	globalOption.JsonLog = true
+	init_log()
+	slog.Info("json-info")
+	slog.Warn("json-warn")
+	out = readStderr()
+	if strings.Contains(out, "json-info") {
+		t.Errorf("quiet JSON log emitted info: %q", out)
+	}
+	if !strings.Contains(out, `"msg":"json-warn"`) {
+		t.Errorf("quiet JSON log missing warn message: %q", out)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(out), "{") {
+		t.Errorf("json_log=true did not produce JSON: %q", out)
 	}
 }
 

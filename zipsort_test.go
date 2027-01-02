@@ -929,6 +929,109 @@ func TestZipSortOutputFailure(t *testing.T) {
 	}
 }
 
+func TestZipSortExecuteOutputErrors(t *testing.T) {
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	t.Cleanup(func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	})
+
+	tests := []struct {
+		name    string
+		entry   zipSortTestEntry
+		missing bool
+		self    bool
+		fake    *fakeTempFile
+	}{
+		{
+			name:    "output directory missing",
+			entry:   zipSortTestEntry{name: "a.txt", content: "AAAA", mod: time.Unix(100, 0)},
+			missing: true,
+		},
+		{
+			name:  "prepare output error",
+			entry: zipSortTestEntry{name: "a.txt", content: "AAAA", mod: time.Unix(100, 0)},
+			self:  true,
+			fake:  &fakeTempFile{failAll: true},
+		},
+		{
+			name:  "create raw error",
+			entry: zipSortTestEntry{name: strings.Repeat("n", 5000) + ".txt", content: "AAAA", mod: time.Unix(100, 0)},
+			fake:  &fakeTempFile{failAll: true},
+		},
+		{
+			name:  "copy data error",
+			entry: zipSortTestEntry{name: "big.txt", content: strings.Repeat("A", 5000), mod: time.Unix(100, 0)},
+			fake:  &fakeTempFile{failAll: true},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			inzip := filepath.Join(t.TempDir(), "in.zip")
+			writeSortTestZip(t, inzip, []zipSortTestEntry{tc.entry})
+			globalOption.Self = tc.self
+			if tc.missing {
+				globalOption.Archive = flags.Filename(filepath.Join(t.TempDir(), "missing", "out.zip"))
+			} else {
+				globalOption.Archive = flags.Filename(filepath.Join(t.TempDir(), "out.zip"))
+			}
+			if tc.fake != nil {
+				useFakeOutput(t, tc.fake)
+			}
+			cmd := ZipSort{SortBy: "none"}
+			if err := cmd.Execute([]string{inzip}); err == nil {
+				t.Fatal("expected Execute to fail")
+			}
+		})
+	}
+}
+
+func TestZipSortSkipsDirectoryEntry(t *testing.T) {
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	t.Cleanup(func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	})
+	globalOption.Self = false
+
+	input := filepath.Join(t.TempDir(), "in.zip")
+	f, err := os.Create(input)
+	if err != nil {
+		t.Fatal("create", err)
+	}
+	zw := zip.NewWriter(f)
+	dirh := &zip.FileHeader{Name: "sub/", Method: zip.Store}
+	dirh.SetMode(os.ModeDir | 0o755)
+	if _, err := zw.CreateHeader(dirh); err != nil {
+		t.Fatal("create dir", err)
+	}
+	fw, err := zw.CreateHeader(&zip.FileHeader{Name: "sub/a.txt", Method: zip.Store})
+	if err != nil {
+		t.Fatal("create file", err)
+	}
+	if _, err := fw.Write([]byte("AAAA")); err != nil {
+		t.Fatal("write file", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal("close file", err)
+	}
+	outzip := filepath.Join(t.TempDir(), "out.zip")
+	globalOption.Archive = flags.Filename(outzip)
+	cmd := ZipSort{SortBy: "name"}
+	if err := cmd.Execute([]string{input}); err != nil {
+		t.Fatal("execute", err)
+	}
+	got := readZipNamesInOrder(t, outzip)
+	if len(got) != 1 || got[0] != "sub/a.txt" {
+		t.Errorf("output entries = %v, want [sub/a.txt]", got)
+	}
+}
+
 func TestZipSortSelfOverwriteRunningBinary(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("cannot replace a running executable on windows")
