@@ -17,7 +17,7 @@ func (cmd *LinkCommand) Execute(args []string) (err error) {
 			slog.Error("open", "name", v, "error", err)
 			return err
 		}
-		defer rd.Close()
+		defer func() { _ = rd.Close() }()
 		err = LinkRelative(cmd.Url, rd, os.Stdout)
 		if err != nil {
 			slog.Error("convert", "name", v, "error", err)

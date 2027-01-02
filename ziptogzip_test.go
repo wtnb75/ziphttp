@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"errors"
 	"hash/crc32"
 	"io"
 	"log/slog"
@@ -659,6 +660,54 @@ func TestSafeOutputPathInvalidNames(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := safeOutputPath(tc.baseDir, tc.target); err == nil {
 				t.Errorf("safeOutputPath(%q, %q) succeeded, want error", tc.baseDir, tc.target)
+			}
+		})
+	}
+}
+
+type tarCloseFailWriter struct {
+	writeErr error
+	closeErr error
+}
+
+func (w *tarCloseFailWriter) Write(p []byte) (int, error) {
+	if w.writeErr != nil {
+		return 0, w.writeErr
+	}
+	return len(p), nil
+}
+
+func (w *tarCloseFailWriter) Close() error {
+	return w.closeErr
+}
+
+func TestZiptoGzipExecuteTarCloseErrors(t *testing.T) {
+	errWrite := errors.New("simulated tar write failure")
+	errClose := errors.New("simulated tar file close failure")
+	tests := []struct {
+		name string
+		w    *tarCloseFailWriter
+		want error
+	}{
+		{name: "tar writer close fails", w: &tarCloseFailWriter{writeErr: errWrite}, want: errWrite},
+		{name: "tar file close fails", w: &tarCloseFailWriter{closeErr: errClose}, want: errClose},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			td := t.TempDir()
+			zipname := filepath.Join(td, "input.zip")
+			makeDeflateZip(t, zipname, map[string][]byte{"a.txt": []byte("a")})
+			setZiptoGzipArchive(t, zipname)
+
+			oldNewTarOutput := newTarOutput
+			newTarOutput = func(string) (io.WriteCloser, error) { return tc.w, nil }
+			t.Cleanup(func() { newTarOutput = oldNewTarOutput })
+
+			// Filter out every entry so only the tar writers' Close runs.
+			cmd := ZiptoGzip{All: true, Tar: filepath.Join(td, "out.tar"), TarFormat: "GNU"}
+			err := cmd.Execute([]string{"missing.txt"})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Execute error = %v, want %v", err, tc.want)
 			}
 		})
 	}

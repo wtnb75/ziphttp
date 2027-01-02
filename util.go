@@ -37,10 +37,19 @@ func CopyGzip(ofp io.Writer, zf *zip.File) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		defer rd.Close()
+		defer func() { _ = rd.Close() }()
 		wr := gzip.NewWriter(ofp)
-		defer wr.Close()
-		return io.Copy(wr, rd)
+		written, err := io.Copy(wr, rd)
+		if err != nil {
+			if cerr := wr.Close(); cerr != nil {
+				slog.Error("close gzip writer", "name", zf.Name, "error", cerr)
+			}
+			return written, err
+		}
+		if err := wr.Close(); err != nil {
+			return written, err
+		}
+		return written, nil
 	}
 	ifp, err := zf.OpenRaw()
 	if err != nil {
@@ -117,7 +126,7 @@ func ArchiveOffset(archivefile string) (int64, error) {
 		slog.Error("open archive", "name", archivefile, "error", err)
 		return 0, err
 	}
-	defer fp.Close()
+	defer func() { _ = fp.Close() }()
 	st, err := fp.Stat()
 	if err != nil {
 		slog.Error("stat archive", "name", archivefile, "error", err)
@@ -456,7 +465,7 @@ func LinkRelative(here string, reader io.Reader, writer io.Writer) error {
 func filtercopy(dst io.Writer, src io.Reader, baseurl string) (int64, error) {
 	if baseurl != "" {
 		rpipe, wpipe := io.Pipe()
-		defer rpipe.Close()
+		defer func() { _ = rpipe.Close() }()
 		var wg sync.WaitGroup
 		var linkErr error
 		wg.Go(func() {
@@ -467,7 +476,10 @@ func filtercopy(dst io.Writer, src io.Reader, baseurl string) (int64, error) {
 				wpipe.CloseWithError(err)
 				return
 			}
-			wpipe.Close()
+			if cerr := wpipe.Close(); cerr != nil {
+				slog.Error("close pipe writer", "error", cerr, "baseurl", baseurl)
+				linkErr = cerr
+			}
 		})
 		written, err := io.Copy(dst, rpipe)
 		if err != nil {

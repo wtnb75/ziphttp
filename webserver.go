@@ -385,7 +385,9 @@ func (h *ZipHandler) writeInternalServerError(w http.ResponseWriter) {
 		w.Header().Del(k)
 	}
 	w.WriteHeader(http.StatusInternalServerError)
-	fmt.Fprint(w, "internal server error")
+	if _, err := fmt.Fprint(w, "internal server error"); err != nil {
+		slog.Error("write response", "error", err)
+	}
 }
 
 func (h *ZipHandler) handle_raw(w http.ResponseWriter, r *http.Request, snap *zipSnapshot, filemap map[uint16]int, method uint16, encoding string, fname string, statuscode *int) error {
@@ -433,7 +435,9 @@ func (h *ZipHandler) handle_gz(w http.ResponseWriter, r *http.Request, snap *zip
 		slog.Error("cannot find", "idx", idx)
 		*statuscode = http.StatusInternalServerError
 		w.WriteHeader(*statuscode)
-		fmt.Fprint(w, "internal server error")
+		if _, err := fmt.Fprint(w, "internal server error"); err != nil {
+			slog.Error("write response", "error", err)
+		}
 		return true
 	}
 	etag := makeGzipETag(fi)
@@ -476,7 +480,7 @@ func (h *ZipHandler) handle_normal(w http.ResponseWriter, r *http.Request, snap 
 			h.writeInternalServerError(w)
 			return err
 		}
-		defer rd.Close()
+		defer func() { _ = rd.Close() }()
 		*statuscode = http.StatusOK
 		w.WriteHeader(*statuscode)
 		if written, err := io.Copy(w, rd); err != nil {
@@ -652,7 +656,9 @@ func (h *ZipHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		statuscode = http.StatusNotFound
 		w.WriteHeader(statuscode)
-		fmt.Fprint(w, "not found")
+		if _, err := fmt.Fprint(w, "not found"); err != nil {
+			slog.Error("write response", "error", err)
+		}
 		return
 	}
 	if h.dirredirect && !snap.exists(fname) && snap.exists(fname+"/"+h.indexname) {
@@ -670,7 +676,9 @@ func (h *ZipHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok || len(filebyenc) == 0 {
 		statuscode = http.StatusNotFound
 		w.WriteHeader(statuscode)
-		fmt.Fprint(w, "not found")
+		if _, err := fmt.Fprint(w, "not found"); err != nil {
+			slog.Error("write response", "error", err)
+		}
 		return
 	}
 	encodings := h.accept_encoding(r)
@@ -823,7 +831,7 @@ func readMemoryArchive(filename string) ([]byte, error) {
 		slog.Error("open file to memory", "file", filename, "error", err)
 		return nil, err
 	}
-	defer fp.Close()
+	defer func() { _ = fp.Close() }()
 	st, err := fp.Stat()
 	if err != nil {
 		slog.Error("stat archive", "file", filename, "error", err)
@@ -852,7 +860,7 @@ func readArchiveBytes(filename string, offset int64) ([]byte, error) {
 		slog.Error("open file to memory", "file", filename, "error", err)
 		return nil, err
 	}
-	defer fp.Close()
+	defer func() { _ = fp.Close() }()
 	return readArchiveBytesFrom(fp, filename, offset)
 }
 
@@ -928,7 +936,11 @@ func (cmd *WebServer) Execute(args []string) (err error) {
 		slog.Error("initialize failed", "error", err)
 		return err
 	}
-	defer cmd.handler.Close()
+	defer func() {
+		if err := cmd.handler.Close(); err != nil {
+			slog.Error("close handler", "error", err)
+		}
+	}()
 	slog.Info("open success", "files", len(cmd.handler.currentMethodmap()), "archives", len(files))
 	for _, hdr := range cmd.Headers {
 		if kv := strings.SplitN(hdr, ":", 2); len(kv) != 2 {
@@ -967,7 +979,11 @@ func (cmd *WebServer) Execute(args []string) (err error) {
 		if err != nil {
 			return err
 		}
-		defer wt.Close()
+		defer func() {
+			if err := wt.Close(); err != nil {
+				slog.Error("close watcher", "error", err)
+			}
+		}()
 	}
 
 	listener, err := do_listen(cmd.Listen)
@@ -1077,7 +1093,9 @@ func (cmd *WebServer) startAutoReload() (*fsnotify.Watcher, error) {
 	for _, path := range cmd.archiveFiles() {
 		if err := wt.Add(path); err != nil {
 			slog.Error("watcher add", "path", path, "error", err)
-			wt.Close()
+			if cerr := wt.Close(); cerr != nil {
+				slog.Error("close watcher", "path", path, "error", cerr)
+			}
 			return nil, err
 		}
 	}

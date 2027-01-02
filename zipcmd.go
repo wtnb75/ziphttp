@@ -116,7 +116,7 @@ func (cmd *ZipCmd) copy_compress_job(jobs chan<- CompressWork, name string, inpu
 		myurl, err = url.JoinPath(cmd.BaseURL, name)
 		if err != nil {
 			slog.Error("url join", "baseurl", cmd.BaseURL, "name", name)
-			ifp.Close()
+			_ = ifp.Close()
 			return err
 		}
 	}
@@ -489,7 +489,11 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 	var bar *progressbar.ProgressBar
 	if cmd.Progress {
 		bar = progressbar.Default(int64(len(entries)), string(globalOption.Archive))
-		defer bar.Close()
+		defer func() {
+			if cerr := bar.Close(); cerr != nil {
+				slog.Error("progressbar close", "error", cerr)
+			}
+		}()
 	}
 	for _, entry := range entries {
 		k, target := entry.name, entry.target
