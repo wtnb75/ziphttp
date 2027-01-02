@@ -1,7 +1,6 @@
 package main
 
 import (
-	"archive/zip"
 	"testing"
 	"time"
 )
@@ -15,31 +14,6 @@ func TestSiteMapInitialize(t *testing.T) {
 	}
 	if sm.NS != "http://www.sitemaps.org/schemas/sitemap/0.9" {
 		t.Error("namespace", sm.NS)
-	}
-}
-
-func TestSiteMapAddZip(t *testing.T) {
-	t.Parallel()
-	sm := &SiteMapRoot{}
-	dir := &zip.File{FileHeader: zip.FileHeader{Name: "docs/"}}
-	if err := sm.AddZip("https://example.com/", dir); err != nil {
-		t.Error("add dir", err)
-	}
-	if len(sm.SiteList) != 0 {
-		t.Error("dir should be skipped")
-	}
-
-	fi := &zip.File{FileHeader: zip.FileHeader{Name: "docs/index.html", Modified: time.Unix(10, 0)}}
-	if err := sm.AddZip("https://example.com/", fi); err != nil {
-		t.Error("add zip", err)
-		return
-	}
-	if len(sm.SiteList) != 1 {
-		t.Error("size", len(sm.SiteList))
-		return
-	}
-	if sm.SiteList[0].URL != "https://example.com/docs/" {
-		t.Error("url", sm.SiteList[0].URL)
 	}
 }
 

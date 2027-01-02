@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -202,6 +203,84 @@ func TestZipCmdSiteMap(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "http://example.com/path/") {
 		t.Errorf("sitemap.xml does not contain expected URL: %s", data)
+	}
+}
+
+func TestZipCmdSiteMapIndex(t *testing.T) {
+	const base = "https://example.com/"
+	cases := []struct {
+		name     string
+		args     []string
+		files    []string
+		wantURLs []string
+	}{
+		{
+			name:     "custom index omits top.html",
+			args:     []string{"--index", "top.html"},
+			files:    []string{"top.html", "guide/top.html", "sub/index.html"},
+			wantURLs: []string{base, base + "guide/", base + "sub/index.html"},
+		},
+		{
+			name:     "default index omits index.html",
+			args:     nil,
+			files:    []string{"index.html", "guide/index.html", "sub/top.html"},
+			wantURLs: []string{base, base + "guide/", base + "sub/top.html"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			input := t.TempDir()
+			for _, f := range tc.files {
+				p := filepath.Join(input, filepath.FromSlash(f))
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal("mkdir", err)
+				}
+				if err := os.WriteFile(p, []byte("hello "+f), 0o644); err != nil {
+					t.Fatal("write", err)
+				}
+			}
+			outzip := filepath.Join(t.TempDir(), "out.zip")
+			args := []string{"ziphttp", "zip", "-f", outzip, "-s", "--sitemap", base}
+			args = append(args, tc.args...)
+			args = append(args, input)
+			runcmd_test(t, args, 0)
+
+			zr, err := zip.OpenReader(outzip)
+			if err != nil {
+				t.Fatal("open output", err)
+			}
+			defer zr.Close()
+			var sitemapFile *zip.File
+			for _, zf := range zr.File {
+				if zf.Name == "sitemap.xml" {
+					sitemapFile = zf
+				}
+			}
+			if sitemapFile == nil {
+				t.Fatal("no sitemap generated")
+			}
+			rc, err := sitemapFile.Open()
+			if err != nil {
+				t.Fatal("open sitemap.xml", err)
+			}
+			defer rc.Close()
+			var sm SiteMapRoot
+			if err := xml.NewDecoder(rc).Decode(&sm); err != nil {
+				t.Fatal("decode sitemap.xml", err)
+			}
+			got := make(map[string]bool, len(sm.SiteList))
+			for _, u := range sm.SiteList {
+				got[u.URL] = true
+			}
+			if len(got) != len(tc.wantURLs) {
+				t.Errorf("sitemap URLs = %v, want %v", got, tc.wantURLs)
+			}
+			for _, want := range tc.wantURLs {
+				if !got[want] {
+					t.Errorf("sitemap URL %q missing, got %v", want, got)
+				}
+			}
+		})
 	}
 }
 

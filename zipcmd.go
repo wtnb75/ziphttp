@@ -17,24 +17,25 @@ import (
 )
 
 type ZipCmd struct {
-	StripRoot bool     `short:"s" long:"strip-root" description:"strip root path"`
-	Exclude   []string `short:"x" long:"exclude" description:"exclude files"`
-	Stored    []string `short:"n" long:"store" description:"non compress patterns"`
-	MinSize   uint     `short:"m" long:"min-size" description:"compress minimum size" default:"512"`
-	Method    string   `long:"method" choice:"deflate" choice:"zopfli" choice:"brotli" choice:"store" choice:"zstd" default:"zopfli" description:"compression method"`
-	Level     int      `long:"compress-level" default:"-1"`
-	UseAsIs   bool     `long:"asis" description:"copy as-is from zipfile"`
-	BaseURL   string   `long:"baseurl" description:"rewrite html link to relative"`
-	SiteMap   string   `long:"sitemap" description:"generate sitemap.xml"`
-	Parallel  uint     `short:"p" long:"parallel" description:"parallel compression"`
-	Delete    bool     `long:"delete" description:"skip entries only in the first input (the first input is the base)"`
-	NoCRC     bool     `long:"no-crc" description:"do not use CRC32 to detect change"`
-	Last      bool     `long:"choose-last" description:"choose first of same as last"`
-	SortBy    string   `long:"sort-by" choice:"none" choice:"name" choice:"time" choice:"usize" choice:"csize"`
-	Reverse   bool     `short:"r" long:"reverse" description:"reversed order"`
-	InMemory  bool     `long:"in-memory" description:"build output in memory instead of temp files"`
-	Progress  bool     `long:"progress" description:"show progress bar"`
-	SkipStore bool     `long:"skip-store" description:"skip file if stored method"`
+	StripRoot     bool     `short:"s" long:"strip-root" description:"strip root path"`
+	Exclude       []string `short:"x" long:"exclude" description:"exclude files"`
+	Stored        []string `short:"n" long:"store" description:"non compress patterns"`
+	MinSize       uint     `short:"m" long:"min-size" description:"compress minimum size" default:"512"`
+	Method        string   `long:"method" choice:"deflate" choice:"zopfli" choice:"brotli" choice:"store" choice:"zstd" default:"zopfli" description:"compression method"`
+	Level         int      `long:"compress-level" default:"-1"`
+	UseAsIs       bool     `long:"asis" description:"copy as-is from zipfile"`
+	BaseURL       string   `long:"baseurl" description:"rewrite html link to relative"`
+	SiteMap       string   `long:"sitemap" description:"generate sitemap.xml"`
+	IndexFilename string   `long:"index" description:"index filename" default:"index.html"`
+	Parallel      uint     `short:"p" long:"parallel" description:"parallel compression"`
+	Delete        bool     `long:"delete" description:"skip entries only in the first input (the first input is the base)"`
+	NoCRC         bool     `long:"no-crc" description:"do not use CRC32 to detect change"`
+	Last          bool     `long:"choose-last" description:"choose first of same as last"`
+	SortBy        string   `long:"sort-by" choice:"none" choice:"name" choice:"time" choice:"usize" choice:"csize"`
+	Reverse       bool     `short:"r" long:"reverse" description:"reversed order"`
+	InMemory      bool     `long:"in-memory" description:"build output in memory instead of temp files"`
+	Progress      bool     `long:"progress" description:"show progress bar"`
+	SkipStore     bool     `long:"skip-store" description:"skip file if stored method"`
 
 	method      uint16
 	nametable   map[string][]*ChooseFile
@@ -147,6 +148,9 @@ func validCompressLevel(method string, level int) bool {
 func (cmd *ZipCmd) validate(args []string) (err error) {
 	if cmd.Parallel == 0 {
 		cmd.Parallel = uint(runtime.NumCPU())
+	}
+	if cmd.IndexFilename == "" {
+		cmd.IndexFilename = "index.html"
 	}
 	method := cmd.Method
 	switch cmd.Method {
@@ -498,7 +502,7 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 			selected[target.Root] = 0
 		}
 		selected[target.Root]++
-		if err := sitemap.AddFile(cmd.SiteMap, "index.html", k, target.ModTime); err != nil {
+		if err := sitemap.AddFile(cmd.SiteMap, cmd.IndexFilename, k, target.ModTime); err != nil {
 			slog.Error("sitemap error", "name", k, "error", err)
 			return err
 		}
