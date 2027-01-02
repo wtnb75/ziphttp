@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -543,6 +544,70 @@ func TestFilterCopy(t *testing.T) {
 			t.Error("mismatch", dst.String())
 		}
 	})
+}
+
+type failAfterReader struct {
+	data []byte
+	err  error
+}
+
+func (r *failAfterReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		return 0, r.err
+	}
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestFilterCopyReadError(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		baseurl string
+		data    string
+	}{
+		{
+			name:    "html",
+			baseurl: "http://example.com/path/to/index.html",
+			data:    `<html><body><a href="http://example.com/path/to/a">a</a>`,
+		},
+		{
+			name:    "passthrough",
+			baseurl: "http://example.com/path/to/a.txt",
+			data:    "plain text",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			src := &failAfterReader{data: []byte(tc.data), err: errors.New("read failed")}
+			dst := &bytes.Buffer{}
+			written, err := filtercopy(dst, src, tc.baseurl)
+			if err == nil {
+				t.Errorf("expected error when the source read fails midway (written=%d)", written)
+			}
+		})
+	}
+}
+
+func TestFilterCopyWriteErrorDoesNotHang(t *testing.T) {
+	t.Parallel()
+	src := strings.NewReader(strings.Repeat(`<p><a href="http://example.com/path/to/x">x</a></p>`, 20000))
+	dst := &failWriter{failAfter: 0}
+	done := make(chan error, 1)
+	go func() {
+		_, err := filtercopy(dst, src, "http://example.com/path/to/index.html")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("expected error when writing the output fails")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("filtercopy did not return after a write failure")
+	}
 }
 
 func TestFixLink(t *testing.T) {

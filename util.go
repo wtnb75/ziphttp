@@ -452,19 +452,28 @@ func filtercopy(dst io.Writer, src io.Reader, baseurl string) (int64, error) {
 		rpipe, wpipe := io.Pipe()
 		defer rpipe.Close()
 		var wg sync.WaitGroup
+		var linkErr error
 		wg.Go(func() {
-			defer wpipe.Close()
 			err := LinkRelative(baseurl, src, wpipe)
 			if err != nil {
 				slog.Error("linkrelative", "error", err, "baseurl", baseurl)
+				linkErr = err
+				wpipe.CloseWithError(err)
+				return
 			}
+			wpipe.Close()
 		})
 		written, err := io.Copy(dst, rpipe)
 		if err != nil {
-			slog.Error("Copy", "baseurl", baseurl)
+			slog.Error("Copy", "baseurl", baseurl, "error", err)
+			// Close the reader before waiting so the writer unblocks.
+			rpipe.CloseWithError(err)
+		}
+		wg.Wait()
+		if err == nil {
+			err = linkErr
 		}
 		slog.Debug("written", "baseurl", baseurl, "written", written)
-		wg.Wait()
 		return written, err
 	}
 	return io.Copy(dst, src)
