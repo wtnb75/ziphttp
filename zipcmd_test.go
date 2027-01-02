@@ -2597,8 +2597,11 @@ func TestZipCmdCompressProcessErrorBranches(t *testing.T) {
 		}
 		jobs := make(chan CompressWork, 1)
 		sm := SiteMapRoot{}
-		if err := cmd.compress_process(&sm, zip.NewWriter(&bytes.Buffer{}), jobs); err != nil {
-			t.Logf("compress_process ended with %v (expected after logging the bad URL)", err)
+		if err := cmd.compress_process(&sm, zip.NewWriter(&bytes.Buffer{}), jobs); err == nil {
+			t.Fatal("expected an error for an invalid baseurl")
+		}
+		if len(jobs) != 0 {
+			t.Fatalf("jobs = %d, want 0", len(jobs))
 		}
 	})
 	t.Run("choose error", func(t *testing.T) {
