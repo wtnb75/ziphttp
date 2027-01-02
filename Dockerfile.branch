@@ -7,5 +7,6 @@ COPY . .
 RUN CGO_ENABLED=0 GOARCH=$TARGETARCH go build -o ziphttp .
 
 FROM scratch
-COPY --from=builder /build/ziphttp /ziphttp
+COPY --chmod=755 --from=builder /build/ziphttp /ziphttp
+USER 65534:65534
 ENTRYPOINT ["/ziphttp"]

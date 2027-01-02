@@ -86,6 +86,10 @@ docker_manifests:
        - "ghcr.io/wtnb75/{{ .ProjectName }}:{{ .Version }}-arm64"
        - "ghcr.io/wtnb75/{{ .ProjectName }}:{{ .Version }}-amd64"
        #- "ghcr.io/wtnb75/{{ .ProjectName }}:{{ .Version }}-wasi"
+  - name_template: "ghcr.io/wtnb75/{{ .ProjectName }}:latest"
+    image_templates:
+       - "ghcr.io/wtnb75/{{ .ProjectName }}:latest-arm64"
+       - "ghcr.io/wtnb75/{{ .ProjectName }}:latest-amd64"
 
 archives:
   - id: ziphttp
