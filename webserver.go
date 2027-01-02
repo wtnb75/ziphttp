@@ -285,9 +285,16 @@ func (h *ZipHandler) accept_encoding(r *http.Request) Encoding {
 	return res
 }
 
-func (h *ZipHandler) filename(r *http.Request) string {
-	fname := r.URL.Path
-	fname = strings.TrimPrefix(fname, h.addprefix)
+func (h *ZipHandler) filename(r *http.Request) (string, bool) {
+	path := r.URL.Path
+	fname := path
+	if h.addprefix != "" {
+		base := strings.TrimSuffix(h.addprefix, "/")
+		if path != base && !strings.HasPrefix(path, base+"/") {
+			return "", false
+		}
+		fname = strings.TrimPrefix(path, base)
+	}
 	fname = h.stripprefix + fname
 	if strings.HasSuffix(fname, "/") {
 		fname += h.indexname
@@ -295,7 +302,7 @@ func (h *ZipHandler) filename(r *http.Request) string {
 		fname = "/" + h.indexname
 	}
 	fname = strings.ReplaceAll(fname, "//", "/")
-	return strings.TrimPrefix(fname, "/")
+	return strings.TrimPrefix(fname, "/"), true
 }
 
 func (h *ZipHandler) handle_pre(w http.ResponseWriter, r *http.Request, snap *zipSnapshot, filemap map[uint16]int, method uint16, encoding string, addsz uint64, statuscode *int) (*zip.File, error) {
@@ -317,9 +324,7 @@ func (h *ZipHandler) handle_pre(w http.ResponseWriter, r *http.Request, snap *zi
 		if ctype != "" {
 			w.Header().Set("Content-Type", ctype)
 		}
-		for k, v := range h.headers {
-			w.Header().Set(k, v)
-		}
+		h.setHeaders(w)
 		addVary(w.Header(), varyAcceptEncoding)
 		etag := makeETag(fi)
 		if conditional(r, etag, fi) {
@@ -363,12 +368,22 @@ func (h *ZipHandler) handle_gzip(w http.ResponseWriter, r *http.Request, snap *z
 	return fmt.Errorf("not found")
 }
 
+// setHeaders applies the -H response headers to a successful response.
+func (h *ZipHandler) setHeaders(w http.ResponseWriter) {
+	for k, v := range h.headers {
+		w.Header().Set(k, v)
+	}
+}
+
 // writeInternalServerError clears the headers that handle_pre already set for
 // the entry body and writes a 500 response, so that a failed open never looks
 // like a successful empty 200 response.
-func writeInternalServerError(w http.ResponseWriter) {
+func (h *ZipHandler) writeInternalServerError(w http.ResponseWriter) {
 	w.Header().Del("Content-Length")
 	w.Header().Del("Content-Encoding")
+	for k := range h.headers {
+		w.Header().Del(k)
+	}
 	w.WriteHeader(http.StatusInternalServerError)
 	fmt.Fprint(w, "internal server error")
 }
@@ -383,7 +398,7 @@ func (h *ZipHandler) handle_raw(w http.ResponseWriter, r *http.Request, snap *zi
 		if err != nil {
 			slog.Error("OpenRaw", "name", fi.Name, "error", err)
 			*statuscode = http.StatusInternalServerError
-			writeInternalServerError(w)
+			h.writeInternalServerError(w)
 			// The error response is already sent: report success so that
 			// send_raw does not fall back to another encoding.
 			return nil
@@ -423,9 +438,7 @@ func (h *ZipHandler) handle_gz(w http.ResponseWriter, r *http.Request, snap *zip
 	}
 	etag := makeGzipETag(fi)
 	w.Header().Set("Content-Type", "application/gzip")
-	for k, v := range h.headers {
-		w.Header().Set(k, v)
-	}
+	h.setHeaders(w)
 	if conditional(r, etag, fi) {
 		*statuscode = http.StatusNotModified
 		w.Header().Add("ETag", etag)
@@ -460,7 +473,7 @@ func (h *ZipHandler) handle_normal(w http.ResponseWriter, r *http.Request, snap 
 		if err != nil {
 			slog.Error("Open", "name", fi.Name, "error", err)
 			*statuscode = http.StatusInternalServerError
-			writeInternalServerError(w)
+			h.writeInternalServerError(w)
 			return err
 		}
 		defer rd.Close()
@@ -635,10 +648,17 @@ func (h *ZipHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	snap := h.acquireSnapshot()
 	defer snap.release()
-	fname := h.filename(r)
+	fname, ok := h.filename(r)
+	if !ok {
+		statuscode = http.StatusNotFound
+		w.WriteHeader(statuscode)
+		fmt.Fprint(w, "not found")
+		return
+	}
 	if h.dirredirect && !snap.exists(fname) && snap.exists(fname+"/"+h.indexname) {
 		statuscode = http.StatusMovedPermanently
 		slog.Info("directory redirect", "url", r.URL, "fname", fname)
+		h.setHeaders(w)
 		w.Header().Set("Location", r.URL.Path+"/")
 		w.WriteHeader(statuscode)
 		return
@@ -855,6 +875,9 @@ func do_listen(listen string) (net.Listener, error) {
 	protos := strings.SplitN(listen, ":", 2)
 	switch protos[0] {
 	case "unix", "tcp", "tcp4", "tcp6":
+		if len(protos) < 2 || protos[1] == "" {
+			return nil, fmt.Errorf("missing address in listen spec %q", listen)
+		}
 		return net.Listen(protos[0], protos[1])
 	}
 	return net.Listen("tcp", listen)
@@ -900,11 +923,7 @@ func (cmd *WebServer) Execute(args []string) (err error) {
 		headers:     make(map[string]string),
 		accesslog:   slog.With("type", "accesslog"),
 	}
-	files := make([]string, 0)
-	files = append(files, archiveFilename())
-	for _, fn := range cmd.AltZipName {
-		files = append(files, string(fn))
-	}
+	files := cmd.archiveFiles()
 	if err = cmd.handler.initialize(files, cmd.InMemory); err != nil {
 		slog.Error("initialize failed", "error", err)
 		return err
@@ -1055,13 +1074,14 @@ func (cmd *WebServer) startAutoReload() (*fsnotify.Watcher, error) {
 		slog.Error("watcher", "error", err)
 		return nil, err
 	}
-	path := archiveFilename()
-	go autoReloadLoop(wt, cmd, path)
-	if err := wt.Add(path); err != nil {
-		slog.Error("watcher add", "error", err)
-		wt.Close()
-		return nil, err
+	for _, path := range cmd.archiveFiles() {
+		if err := wt.Add(path); err != nil {
+			slog.Error("watcher add", "path", path, "error", err)
+			wt.Close()
+			return nil, err
+		}
 	}
+	go autoReloadLoop(wt, cmd)
 	return wt, nil
 }
 
@@ -1075,7 +1095,7 @@ func (cmd *WebServer) startAutoReload() (*fsnotify.Watcher, error) {
 // overwriting the watched path drops its link count to zero, which
 // inotify surfaces as an attribute change (IN_ATTRIB) rather than a
 // delete/rename of the watch itself. All three are treated the same way.
-func autoReloadLoop(wt *fsnotify.Watcher, cmd *WebServer, watchPath string) {
+func autoReloadLoop(wt *fsnotify.Watcher, cmd *WebServer) {
 	for {
 		select {
 		case event, ok := <-wt.Events:
@@ -1087,7 +1107,7 @@ func autoReloadLoop(wt *fsnotify.Watcher, cmd *WebServer, watchPath string) {
 			switch {
 			case event.Has(fsnotify.Remove), event.Has(fsnotify.Rename), event.Has(fsnotify.Chmod):
 				slog.Info("watched file replaced, re-arming watch", "name", event.Name)
-				if err := wt.Add(watchPath); err != nil {
+				if err := wt.Add(event.Name); err != nil {
 					slog.Error("re-add watcher", "error", err)
 				}
 				if err := cmd.Reload(); err != nil {
@@ -1141,12 +1161,19 @@ func (cmd *WebServer) Shutdown(ctx context.Context) error {
 	return err
 }
 
-func (cmd *WebServer) Reload() error {
-	files := make([]string, 0)
+// archiveFiles returns the archives served and watched by the command: the
+// main archive from -f/--self followed by the --add files.
+func (cmd *WebServer) archiveFiles() []string {
+	files := make([]string, 0, 1+len(cmd.AltZipName))
 	files = append(files, archiveFilename())
 	for _, fn := range cmd.AltZipName {
 		files = append(files, string(fn))
 	}
+	return files
+}
+
+func (cmd *WebServer) Reload() error {
+	files := cmd.archiveFiles()
 	slog.Info("reloading archive", "name", files, "inmemory", cmd.InMemory)
 	return cmd.handler.initialize(files, cmd.InMemory)
 }

@@ -475,6 +475,7 @@ func TestFilename(t *testing.T) {
 		indexname   string
 		path        string
 		expected    string
+		matched     bool
 	}{
 		{
 			name:        "normalize and strip addprefix",
@@ -483,6 +484,7 @@ func TestFilename(t *testing.T) {
 			indexname:   "index.html",
 			path:        "/static/docs//a.txt",
 			expected:    "root/docs/a.txt",
+			matched:     true,
 		},
 		{
 			name:        "root with index",
@@ -491,6 +493,7 @@ func TestFilename(t *testing.T) {
 			indexname:   "index.html",
 			path:        "/",
 			expected:    "index.html",
+			matched:     true,
 		},
 		{
 			name:        "empty path with index",
@@ -499,6 +502,61 @@ func TestFilename(t *testing.T) {
 			indexname:   "home.html",
 			path:        "",
 			expected:    "home.html",
+			matched:     true,
+		},
+		{
+			name:        "addprefix exact path serves index",
+			stripprefix: "",
+			addprefix:   "/app",
+			indexname:   "index.html",
+			path:        "/app",
+			expected:    "index.html",
+			matched:     true,
+		},
+		{
+			name:        "addprefix path under prefix",
+			stripprefix: "",
+			addprefix:   "/app",
+			indexname:   "index.html",
+			path:        "/app/docs/a.txt",
+			expected:    "docs/a.txt",
+			matched:     true,
+		},
+		{
+			name:        "path outside addprefix",
+			stripprefix: "",
+			addprefix:   "/app",
+			indexname:   "index.html",
+			path:        "/other/x.txt",
+			expected:    "",
+			matched:     false,
+		},
+		{
+			name:        "addprefix with trailing slash",
+			stripprefix: "",
+			addprefix:   "/app/",
+			indexname:   "index.html",
+			path:        "/app/docs/a.txt",
+			expected:    "docs/a.txt",
+			matched:     true,
+		},
+		{
+			name:        "addprefix with trailing slash exact path",
+			stripprefix: "",
+			addprefix:   "/app/",
+			indexname:   "index.html",
+			path:        "/app",
+			expected:    "index.html",
+			matched:     true,
+		},
+		{
+			name:        "addprefix not at path separator",
+			stripprefix: "",
+			addprefix:   "/app",
+			indexname:   "index.html",
+			path:        "/appx.txt",
+			expected:    "",
+			matched:     false,
 		},
 	}
 	for _, tt := range tdata {
@@ -510,7 +568,11 @@ func TestFilename(t *testing.T) {
 			}
 			req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/", bytes.NewBuffer([]byte{}))
 			req.URL.Path = tt.path
-			if got := h.filename(req); got != tt.expected {
+			got, ok := h.filename(req)
+			if ok != tt.matched {
+				t.Error("match mismatch", ok, tt.matched)
+			}
+			if got != tt.expected {
 				t.Error("filename mismatch", got, tt.expected)
 			}
 		})
@@ -557,6 +619,111 @@ func TestHeaderInjection(t *testing.T) {
 	}
 	if hdr := got.Result().Header.Get("X-Test"); hdr != "ok" {
 		t.Error("X-Test", hdr)
+	}
+}
+
+func TestAddPrefixServesOnlyUnderPrefix(t *testing.T) {
+	t.Parallel()
+	hdl := ZipHandler{
+		addprefix: "/app",
+		indexname: "index.html",
+	}
+	if err := hdl.initialize_memory([][]byte{makeCommentZip(t,
+		commentZipEntry{name: "index.html"},
+		commentZipEntry{name: "docs/a.txt"},
+		commentZipEntry{name: "appx.txt"},
+	)}); err != nil {
+		t.Fatal("initialize", err)
+	}
+	tests := []struct {
+		path string
+		want int
+	}{
+		{path: "/app/", want: http.StatusOK},
+		{path: "/app", want: http.StatusOK},
+		{path: "/app/docs/a.txt", want: http.StatusOK},
+		{path: "/appx.txt", want: http.StatusNotFound},
+		{path: "/docs/a.txt", want: http.StatusNotFound},
+		{path: "/", want: http.StatusNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com"+tt.path, bytes.NewBuffer(nil))
+			got := httptest.NewRecorder()
+			hdl.ServeHTTP(got, req)
+			if got.Code != tt.want {
+				t.Error("status", got.Code, tt.want)
+			}
+		})
+	}
+}
+
+func TestHeaderScope(t *testing.T) {
+	t.Parallel()
+	archive := makeCommentZip(t,
+		commentZipEntry{name: "index.html"},
+		commentZipEntry{name: "dir/index.html"},
+	)
+	hdl := ZipHandler{
+		indexname:   "index.html",
+		dirredirect: true,
+		headers:     map[string]string{"X-Test": "ok"},
+	}
+	if err := hdl.initialize_memory([][]byte{archive}); err != nil {
+		t.Fatal("initialize", err)
+	}
+
+	request := func(t *testing.T, path, method string, header map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "http://dummy.url.com"+path, bytes.NewBuffer(nil))
+		for k, v := range header {
+			req.Header.Set(k, v)
+		}
+		got := httptest.NewRecorder()
+		hdl.ServeHTTP(got, req)
+		return got
+	}
+
+	// 200
+	got := request(t, "/", http.MethodGet, nil)
+	if got.Code != http.StatusOK || got.Header().Get("X-Test") != "ok" {
+		t.Error("200 header", got.Code, got.Header().Get("X-Test"))
+	}
+	// 304
+	etag := got.Header().Get("ETag")
+	got = request(t, "/", http.MethodGet, map[string]string{"If-None-Match": etag})
+	if got.Code != http.StatusNotModified || got.Header().Get("X-Test") != "ok" {
+		t.Error("304 header", got.Code, got.Header().Get("X-Test"))
+	}
+	// 301
+	got = request(t, "/dir", http.MethodGet, nil)
+	if got.Code != http.StatusMovedPermanently || got.Header().Get("X-Test") != "ok" {
+		t.Error("301 header", got.Code, got.Header().Get("X-Test"))
+	}
+	// 404
+	got = request(t, "/missing", http.MethodGet, nil)
+	if got.Code != http.StatusNotFound || got.Header().Get("X-Test") != "" {
+		t.Error("404 header", got.Code, got.Header().Get("X-Test"))
+	}
+	// 405
+	got = request(t, "/", http.MethodPost, nil)
+	if got.Code != http.StatusMethodNotAllowed || got.Header().Get("X-Test") != "" {
+		t.Error("405 header", got.Code, got.Header().Get("X-Test"))
+	}
+	// 500
+	broken := ZipHandler{
+		indexname: "index.html",
+		headers:   map[string]string{"X-Test": "ok"},
+	}
+	if err := broken.initialize_memory([][]byte{makeRawEntryZip(t, "unsupported.lzma", Lzma, []byte("not decodable"))}); err != nil {
+		t.Fatal("initialize broken", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/unsupported.lzma", bytes.NewBuffer(nil))
+	req.Header.Set("Accept-Encoding", "gzip")
+	got = httptest.NewRecorder()
+	broken.ServeHTTP(got, req)
+	if got.Code != http.StatusInternalServerError || got.Header().Get("X-Test") != "" {
+		t.Error("500 header", got.Code, got.Header().Get("X-Test"))
 	}
 }
 
@@ -1703,6 +1870,19 @@ func TestDoListenDefaultAndInvalid(t *testing.T) {
 	}
 }
 
+func TestDoListenMissingAddress(t *testing.T) {
+	t.Parallel()
+	for _, spec := range []string{"unix", "unix:", "tcp", "tcp:", "tcp4", "tcp4:", "tcp6", "tcp6:"} {
+		t.Run(spec, func(t *testing.T) {
+			ln, err := do_listen(spec)
+			if err == nil {
+				ln.Close()
+				t.Error("expected error for missing address")
+			}
+		})
+	}
+}
+
 func TestMultipleArchiveInitializeAndServe(t *testing.T) {
 	t.Parallel()
 	td := t.TempDir()
@@ -2712,6 +2892,48 @@ func TestAutoReloadLoopInPlaceWrite(t *testing.T) {
 		t.Fatal("close", err)
 	}
 	waitForMethod(t, &cmd.handler, "d.txt", 2*time.Second)
+}
+
+func TestAutoReloadWatchesAddedFiles(t *testing.T) {
+	dir := t.TempDir()
+	mainZip := filepath.Join(dir, "archive.zip")
+	addedZip := filepath.Join(dir, "added.zip")
+	if err := createSimpleZip(mainZip, "a.txt", []byte("v1")); err != nil {
+		t.Fatal("create main zip", err)
+	}
+	if err := createSimpleZip(addedZip, "b.txt", []byte("v1")); err != nil {
+		t.Fatal("create added zip", err)
+	}
+
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	defer func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	}()
+	globalOption.Self = false
+	globalOption.Archive = flags.Filename(mainZip)
+
+	cmd := WebServer{AltZipName: []flags.Filename{flags.Filename(addedZip)}}
+	if err := cmd.handler.initialize([]string{mainZip, addedZip}, false); err != nil {
+		t.Fatal("initial initialize", err)
+	}
+	defer cmd.handler.Close()
+
+	wt, err := cmd.startAutoReload()
+	if err != nil {
+		t.Fatal("startAutoReload", err)
+	}
+	defer wt.Close()
+
+	tmp := addedZip + ".tmp"
+	if err := createSimpleZip(tmp, "c.txt", []byte("v2")); err != nil {
+		t.Fatal("create tmp", err)
+	}
+	if err := os.Rename(tmp, addedZip); err != nil {
+		t.Fatal("rename", err)
+	}
+	waitForMethod(t, &cmd.handler, "c.txt", 2*time.Second)
 }
 
 // flakyFileZip wraps a ZipFile whose File() call returns nil the second

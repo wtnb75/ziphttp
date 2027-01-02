@@ -20,6 +20,16 @@ comment is a media type with a `type/subtype` form, such as
 `text/plain; charset=utf-8`. A comment without `/` (for example `hello` or
 `v1.0`) is ignored and the type is determined from the file extension.
 
+## URL prefix and response headers
+
+`--addprefix /app` serves the archive only under that prefix: `/app/` and
+`/app` (the index) are served, while paths outside the prefix are `404`. The
+prefix matches on a path separator, so `/appx.txt` is not served.
+
+`-H 'Name: value'` adds a response header. It is applied to successful
+responses (`200`, `301` and `304`) and not to error responses (`404`, `405` and
+`500`), so a `Cache-Control` value is not cached for an error response.
+
 ## Installation
 
 from release: download a binary from [releases](https://github.com/wtnb75/ziphttp/releases)
