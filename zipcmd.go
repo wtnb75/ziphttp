@@ -386,6 +386,10 @@ func closeZipIOs(ios []ZipIO) error {
 	return firstErr
 }
 
+// closeZipIOsFunc is replaced in tests to observe when the ZipIOs are closed
+// relative to the temporary directory cleanup.
+var closeZipIOsFunc = closeZipIOs
+
 func (cmd *ZipCmd) generate_sitemap(root *SiteMapRoot, zipwr *zip.Writer) error {
 	if cmd.SiteMap != "" {
 		slog.Info("generating sitemap", "num", len(root.SiteList))
@@ -561,7 +565,7 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 	// Registered after the tempdir cleanup so all ZipIO files are closed
 	// before the temporary directory is removed.
 	defer func() {
-		if cerr := closeZipIOs(cmd.zipios); cerr != nil && err == nil {
+		if cerr := closeZipIOsFunc(cmd.zipios); cerr != nil && err == nil {
 			err = cerr
 		}
 	}()

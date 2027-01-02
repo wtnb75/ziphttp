@@ -2014,6 +2014,10 @@ func TestZipCmdExecuteClosesZipIOs(t *testing.T) {
 	defer func() {
 		globalOption = orig_global
 	}()
+	origClose := closeZipIOsFunc
+	t.Cleanup(func() {
+		closeZipIOsFunc = origClose
+	})
 	tests := []struct {
 		name    string
 		baseURL string
@@ -2024,6 +2028,26 @@ func TestZipCmdExecuteClosesZipIOs(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			var closedDirs []string
+			closeZipIOsFunc = func(ios []ZipIO) error {
+				for _, z := range ios {
+					fz, ok := z.(*FileZip)
+					if !ok {
+						continue
+					}
+					dir := filepath.Dir(fz.name)
+					_, statErr := os.Stat(dir)
+					if statErr != nil {
+						t.Errorf("temp dir %s was removed before ZipIO was closed: %v", dir, statErr)
+						continue
+					}
+					closedDirs = append(closedDirs, dir)
+				}
+				return origClose(ios)
+			}
+			t.Cleanup(func() {
+				closeZipIOsFunc = origClose
+			})
 			globalOption.Self = false
 			input := t.TempDir()
 			if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o600); err != nil {
@@ -2048,6 +2072,9 @@ func TestZipCmdExecuteClosesZipIOs(t *testing.T) {
 			}
 			if len(cmd.zipios) == 0 {
 				t.Fatal("no ZipIO was created")
+			}
+			if len(closedDirs) == 0 {
+				t.Fatal("closeZipIOs was not called with a FileZip")
 			}
 			tmpdir := ""
 			for i, z := range cmd.zipios {
