@@ -18,7 +18,7 @@ func (cmd *ZipList) Execute(args []string) (err error) {
 		slog.Error("open error", "error", err)
 		return err
 	}
-	defer zipfile.Close()
+	defer func() { _ = zipfile.Close() }()
 	typemap := map[uint16]string{
 		zip.Store:   "S",
 		zip.Deflate: "D",

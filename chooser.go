@@ -210,13 +210,17 @@ func (c *ChooseFile) FixCRC(baseurl string) error {
 	if err != nil {
 		return err
 	}
-	defer fi.Close()
+	defer func() { _ = fi.Close() }()
 	cksum := crc32.NewIEEE()
 	if baseurl != "" {
 		r, w := io.Pipe()
-		defer r.Close()
+		defer func() { _ = r.Close() }()
 		go func() {
-			defer w.Close()
+			defer func() {
+				if cerr := w.Close(); cerr != nil {
+					slog.Error("close pipe writer", "error", cerr)
+				}
+			}()
 			written, err := io.Copy(w, fi)
 			if err != nil {
 				slog.Error("copy to buf", "error", err, "written", written)

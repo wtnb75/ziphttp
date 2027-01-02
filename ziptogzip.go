@@ -108,7 +108,7 @@ func (cmd *ZiptoGzip) output(fi *zip.File, ofp io.Writer) (int64, error) {
 			slog.Error("open zip", "name", fi.Name, "error", err)
 			return 0, err
 		}
-		defer arcfile.Close()
+		defer func() { _ = arcfile.Close() }()
 		return io.Copy(ofp, arcfile)
 	}
 }
@@ -126,7 +126,7 @@ func (cmd *ZiptoGzip) Execute(args []string) (err error) {
 		slog.Error("open error", "error", err)
 		return err
 	}
-	defer zipfile.Close()
+	defer func() { _ = zipfile.Close() }()
 	var tarfile *tar.Writer
 	var tarfp io.WriteCloser
 	if cmd.Tar != "" {
@@ -140,10 +140,24 @@ func (cmd *ZiptoGzip) Execute(args []string) (err error) {
 				slog.Error("open tar", "name", cmd.Tar, "error", err)
 				return err
 			}
-			defer tarfp.Close()
+			defer func() {
+				if cerr := tarfp.Close(); cerr != nil {
+					slog.Error("close tar", "name", cmd.Tar, "error", cerr)
+					if err == nil {
+						err = cerr
+					}
+				}
+			}()
 		}
 		tarfile = tar.NewWriter(tarfp)
-		defer tarfile.Close()
+		defer func() {
+			if cerr := tarfile.Close(); cerr != nil {
+				slog.Error("close tar writer", "name", cmd.Tar, "error", cerr)
+				if err == nil {
+					err = cerr
+				}
+			}
+		}()
 	}
 	var tarformat tar.Format
 	switch cmd.TarFormat {

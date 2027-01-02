@@ -21,8 +21,11 @@ linters:
     - predeclared
     - sloglint
     - staticcheck
-  disable:
-    - errcheck
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
 formatters:
   enable:
     - gofmt

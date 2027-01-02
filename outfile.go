@@ -72,8 +72,12 @@ func newAtomicOutput(target string, mode os.FileMode) (*atomicOutput, error) {
 	path := tmp.Name()
 	if err := tmp.Chmod(mode); err != nil {
 		slog.Error("chmod temp", "path", path, "error", err)
-		tmp.Close()
-		os.Remove(path)
+		if cerr := tmp.Close(); cerr != nil {
+			slog.Error("close temp", "path", path, "error", cerr)
+		}
+		if rerr := os.Remove(path); rerr != nil {
+			slog.Error("remove temp", "path", path, "error", rerr)
+		}
 		return nil, err
 	}
 	slog.Debug("temp output", "path", path, "target", target)
@@ -109,7 +113,7 @@ func prepare_output(out *atomicOutput, self bool) (*zip.Writer, error) {
 			slog.Error("cmd open", "name", cmd_exc, "error", err)
 			return nil, err
 		}
-		defer cmd_fp.Close()
+		defer func() { _ = cmd_fp.Close() }()
 		written, err = io.Copy(ofp, cmd_fp)
 		if err != nil {
 			slog.Error("cmd copy", "name", cmd_exc, "dest", out.target, "error", err, "written", written)

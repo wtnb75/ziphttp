@@ -56,6 +56,23 @@ func TestCopyGzip(t *testing.T) {
 	}
 }
 
+func TestCopyGzipCloseError(t *testing.T) {
+	t.Parallel()
+	data := buildStoredZip(t, "", rawZipEntry{name: "a.txt", content: []byte("hello")})
+	path := writeTempArchive(t, data)
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatal("open zip", err)
+	}
+	defer func() { _ = zr.Close() }()
+	// Allow the gzip header write and fail the flush on Close.
+	dst := &failWriter{failAfter: GzipHeaderSize}
+	written, err := CopyGzip(dst, zr.File[0])
+	if err == nil {
+		t.Errorf("expected error when the gzip writer Close fails (written=%d)", written)
+	}
+}
+
 func Test_ispat(t *testing.T) {
 	t.Parallel()
 	if ispat([]byte("hello.txt"), []string{"text/*"}) != true {
