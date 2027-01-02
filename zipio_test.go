@@ -105,6 +105,50 @@ func TestFileZipWriterError(t *testing.T) {
 	}
 }
 
+func TestFileZipClosePreviousError(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		call func(f *FileZip) error
+	}{
+		{
+			name: "reader",
+			call: func(f *FileZip) error {
+				_, err := f.Reader()
+				return err
+			},
+		},
+		{
+			name: "writer",
+			call: func(f *FileZip) error {
+				_, err := f.Writer()
+				return err
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "data.zip")
+			fp, err := os.Create(path)
+			if err != nil {
+				t.Fatal("create", err)
+			}
+			if err := fp.Close(); err != nil {
+				t.Fatal("close", err)
+			}
+			f := NewFileZip(path)
+			f.fp = fp
+			if err := tc.call(f); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("error = %v, want os.ErrClosed", err)
+			}
+			if f.fp != nil {
+				t.Error("FileZip kept the file open after a Close error")
+			}
+		})
+	}
+}
+
 func TestFileZipReopenClosesPrevious(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "data.zip")

@@ -2,6 +2,7 @@ package main
 
 import (
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
@@ -29,6 +30,21 @@ func TestSelf(t *testing.T) {
 	if archiveFilename() == "hello.zip" {
 		t.Error("hello.zip(false)")
 	}
+}
+
+func TestInitLogQuietAndJSON(t *testing.T) {
+	old := globalOption
+	oldDefault := slog.Default()
+	t.Cleanup(func() {
+		globalOption = old
+		slog.SetDefault(oldDefault)
+	})
+	globalOption.Quiet = true
+	globalOption.Verbose = false
+	globalOption.JsonLog = false
+	init_log()
+	globalOption.JsonLog = true
+	init_log()
 }
 
 func runcmd_test(t *testing.T, args []string, rval int) (string, string) {

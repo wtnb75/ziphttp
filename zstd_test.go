@@ -153,6 +153,18 @@ func TestZstdDecompressRejectsHugeWindow(t *testing.T) {
 	}
 }
 
+func TestZstdErrorReader(t *testing.T) {
+	t.Parallel()
+	want := errors.New("decoder setup failed")
+	r := zstdErrorReader{err: want}
+	if n, err := r.Read(make([]byte, 8)); n != 0 || !errors.Is(err, want) {
+		t.Errorf("Read = %d, %v, want 0, %v", n, err, want)
+	}
+	if err := r.Close(); err != nil {
+		t.Errorf("Close = %v, want nil", err)
+	}
+}
+
 func TestZipCmdZstdRoundTrip(t *testing.T) {
 	orig_global := globalOption
 	defer func() {

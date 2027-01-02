@@ -11,14 +11,16 @@ import (
 var (
 	errFakeWrite = errors.New("simulated write failure")
 	errFakeClose = errors.New("simulated close failure")
+	errFakeSync  = errors.New("simulated sync failure")
 )
 
 // fakeTempFile stands in for the temporary output file in tests. It can fail
-// writes, or its Close, on demand.
+// writes, Sync, or Close on demand.
 type fakeTempFile struct {
 	failOn   []byte // fail Write when p contains this
 	failAll  bool   // fail every Write
 	closeErr error
+	syncErr  error
 }
 
 func (f *fakeTempFile) Write(p []byte) (int, error) {
@@ -36,7 +38,7 @@ func (f *fakeTempFile) Name() string { return "fake-temp" }
 
 func (f *fakeTempFile) Chmod(os.FileMode) error { return nil }
 
-func (f *fakeTempFile) Sync() error { return nil }
+func (f *fakeTempFile) Sync() error { return f.syncErr }
 
 // useFakeOutput replaces the atomic output factory with one backed by fake for
 // the duration of the test.
@@ -195,4 +197,65 @@ func TestAtomicOutputSymlinkLoop(t *testing.T) {
 	if _, err := newAtomicOutput(a, 0o644); err == nil {
 		t.Fatal("expected an error for a symlink loop")
 	}
+}
+
+func TestPrepareOutputErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		fake    *fakeTempFile
+		wantErr error
+	}{
+		{
+			name:    "copy executable fails",
+			fake:    &fakeTempFile{failAll: true},
+			wantErr: errFakeWrite,
+		},
+		{
+			name: "sync fails",
+			fake: &fakeTempFile{syncErr: errFakeSync},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out := &atomicOutput{target: filepath.Join(t.TempDir(), "out.zip"), tmp: tc.fake, path: "fake-temp"}
+			zw, err := prepare_output(out, true)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("prepare_output error = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("prepare_output: %v", err)
+			}
+			if zw == nil {
+				t.Fatal("prepare_output returned a nil writer")
+			}
+		})
+	}
+}
+
+func TestAtomicOutputAbortErrors(t *testing.T) {
+	t.Run("close fails", func(t *testing.T) {
+		fake := &fakeTempFile{closeErr: errFakeClose}
+		out := &atomicOutput{target: "out.zip", tmp: fake, path: filepath.Join(t.TempDir(), "missing.tmp")}
+		out.Abort()
+		if !out.done {
+			t.Error("Abort did not mark the output done")
+		}
+	})
+	t.Run("remove fails", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "not-empty")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal("mkdir", err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "child"), []byte("x"), 0o600); err != nil {
+			t.Fatal("write child", err)
+		}
+		out := &atomicOutput{target: "out.zip", tmp: &fakeTempFile{}, path: dir}
+		out.Abort()
+		if !out.done {
+			t.Error("Abort did not mark the output done")
+		}
+	})
 }

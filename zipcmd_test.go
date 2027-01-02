@@ -2353,6 +2353,346 @@ func (z *fakeZipIO) Close() error {
 }
 func (z *fakeZipIO) String() string { return z.name }
 
+func TestZipCmdCopyAsisErrors(t *testing.T) {
+	t.Parallel()
+	data := buildStoredZip(t, "", rawZipEntry{name: "a.txt", content: []byte(strings.Repeat("A", 5000))})
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal("open zip", err)
+	}
+	cf := &ChooseFile{Name: "a.txt", ZipFile: zr.File[0]}
+	tests := []struct {
+		name    string
+		outName string
+		wantErr bool
+	}{
+		{name: "create raw header write error", outName: strings.Repeat("n", 5000), wantErr: true},
+		{name: "copy data write error", outName: "a.txt", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			zw := zip.NewWriter(&failWriter{failAfter: 0})
+			cmd := ZipCmd{}
+			err := cmd.copy_asis(zw, tc.outName, cf)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("copy_asis error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestZipCmdCopyCompressJobStoredPattern(t *testing.T) {
+	t.Parallel()
+	td := t.TempDir()
+	if err := os.WriteFile(filepath.Join(td, "keep.bin"), []byte("hello"), 0o600); err != nil {
+		t.Fatal("write", err)
+	}
+	cf := &ChooseFile{Root: td, Name: "keep.bin", UncompressedSize: 5}
+	jobs := make(chan CompressWork, 1)
+	cmd := ZipCmd{method: zip.Deflate, Stored: []string{"*.bin"}}
+	if err := cmd.copy_compress_job(jobs, "keep.bin", cf); err != nil {
+		t.Fatal("copy_compress_job", err)
+	}
+	if len(jobs) != 1 {
+		t.Fatalf("jobs = %d, want 1", len(jobs))
+	}
+	job := <-jobs
+	if job.Header.Method != zip.Store {
+		t.Errorf("method = %d, want Store", job.Header.Method)
+	}
+}
+
+func TestValidCompressLevelUnknownMethod(t *testing.T) {
+	t.Parallel()
+	if validCompressLevel("unknown", -1) {
+		t.Error("validCompressLevel accepted an unknown method")
+	}
+}
+
+func TestZipCmdSkipsDirectoryEntryInInputZip(t *testing.T) {
+	orig_global := globalOption
+	t.Cleanup(func() { globalOption = orig_global })
+
+	td := t.TempDir()
+	input := filepath.Join(td, "input.zip")
+	f, err := os.Create(input)
+	if err != nil {
+		t.Fatal("create zip", err)
+	}
+	zw := zip.NewWriter(f)
+	dirh := &zip.FileHeader{Name: "sub/", Method: zip.Store}
+	dirh.SetMode(os.ModeDir | 0o755)
+	if _, err := zw.CreateHeader(dirh); err != nil {
+		t.Fatal("create dir entry", err)
+	}
+	fw, err := zw.CreateHeader(&zip.FileHeader{Name: "sub/a.txt", Method: zip.Deflate})
+	if err != nil {
+		t.Fatal("create file entry", err)
+	}
+	if _, err := fw.Write([]byte("hello")); err != nil {
+		t.Fatal("write file entry", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal("close file", err)
+	}
+
+	output := filepath.Join(t.TempDir(), "out.zip")
+	globalOption.Self = false
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{input}); err != nil {
+		t.Fatal("Execute", err)
+	}
+	zr, err := zip.OpenReader(output)
+	if err != nil {
+		t.Fatal("open output", err)
+	}
+	defer zr.Close()
+	if len(zr.File) != 1 || zr.File[0].Name != "sub/a.txt" {
+		t.Errorf("unexpected entries: %v", zr.File)
+	}
+}
+
+func TestZipCmdExecuteMkdirTempError(t *testing.T) {
+	orig_global := globalOption
+	t.Cleanup(func() { globalOption = orig_global })
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+
+	input := t.TempDir()
+	if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	globalOption.Self = false
+	globalOption.Archive = flags.Filename(filepath.Join(t.TempDir(), "out.zip"))
+	cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: false, SortBy: "none"}
+	if err := cmd.Execute([]string{input}); err == nil {
+		t.Fatal("expected Execute to fail when TMPDIR does not exist")
+	}
+}
+
+func TestZipCmdExecuteCloseZipIOsError(t *testing.T) {
+	orig_global := globalOption
+	t.Cleanup(func() { globalOption = orig_global })
+	origClose := closeZipIOsFunc
+	t.Cleanup(func() { closeZipIOsFunc = origClose })
+	want := errors.New("zipio close failed")
+	closeZipIOsFunc = func([]ZipIO) error { return want }
+
+	input := t.TempDir()
+	if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	globalOption.Self = false
+	globalOption.Archive = flags.Filename(filepath.Join(t.TempDir(), "out.zip"))
+	cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{input}); !errors.Is(err, want) {
+		t.Fatalf("Execute error = %v, want %v", err, want)
+	}
+}
+
+func TestZipCmdExecuteExistingSitemapDisablesGeneration(t *testing.T) {
+	orig_global := globalOption
+	t.Cleanup(func() { globalOption = orig_global })
+
+	td := t.TempDir()
+	input := filepath.Join(td, "input.zip")
+	if err := os.WriteFile(input, buildStoredZip(t, "",
+		rawZipEntry{name: "sitemap.xml", content: []byte("<urlset></urlset>")},
+		rawZipEntry{name: "a.txt", content: []byte("hello")},
+	), 0o600); err != nil {
+		t.Fatal("write input zip", err)
+	}
+	output := filepath.Join(t.TempDir(), "out.zip")
+	globalOption.Self = false
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none", SiteMap: "https://example.com"}
+	if err := cmd.Execute([]string{input}); err != nil {
+		t.Fatal("Execute", err)
+	}
+	zr, err := zip.OpenReader(output)
+	if err != nil {
+		t.Fatal("open output", err)
+	}
+	defer zr.Close()
+	count := 0
+	for _, f := range zr.File {
+		if f.Name == "sitemap.xml" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("sitemap.xml entries = %d, want 1", count)
+	}
+}
+
+func TestZipCmdExecuteOutputDirectoryMissing(t *testing.T) {
+	orig_global := globalOption
+	t.Cleanup(func() { globalOption = orig_global })
+
+	input := t.TempDir()
+	if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	globalOption.Self = false
+	globalOption.Archive = flags.Filename(filepath.Join(t.TempDir(), "missing", "out.zip"))
+	cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{input}); err == nil {
+		t.Fatal("expected Execute to fail when the output directory does not exist")
+	}
+}
+
+func TestZipCmdExecutePrepareOutputError(t *testing.T) {
+	orig_global := globalOption
+	t.Cleanup(func() { globalOption = orig_global })
+	useFakeOutput(t, &fakeTempFile{failAll: true})
+
+	input := t.TempDir()
+	if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal("write input", err)
+	}
+	globalOption.Self = true
+	globalOption.Archive = flags.Filename(filepath.Join(t.TempDir(), "out.zip"))
+	cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{input}); !errors.Is(err, errFakeWrite) {
+		t.Fatalf("Execute error = %v, want %v", err, errFakeWrite)
+	}
+}
+
+func TestZipCmdCompressProcessErrorBranches(t *testing.T) {
+	t.Run("last root not found", func(t *testing.T) {
+		td := t.TempDir()
+		if err := os.WriteFile(filepath.Join(td, "a.txt"), []byte("abc"), 0o600); err != nil {
+			t.Fatal("write", err)
+		}
+		cmd := ZipCmd{
+			method:  zip.Deflate,
+			Last:    true,
+			BaseURL: "https://example.com",
+			nametable: map[string][]*ChooseFile{
+				"a.txt": {{Root: td, Name: "a.txt", ModTime: time.Unix(1, 0), UncompressedSize: 3}},
+			},
+		}
+		jobs := make(chan CompressWork, 1)
+		sm := SiteMapRoot{}
+		if err := cmd.compress_process(&sm, zip.NewWriter(&bytes.Buffer{}), jobs); err == nil {
+			t.Fatal("expected an error for an unmatched candidate")
+		}
+	})
+	t.Run("last invalid baseurl", func(t *testing.T) {
+		td := t.TempDir()
+		if err := os.WriteFile(filepath.Join(td, "a.txt"), []byte("abc"), 0o600); err != nil {
+			t.Fatal("write", err)
+		}
+		cmd := ZipCmd{
+			method:  zip.Deflate,
+			Last:    true,
+			BaseURL: "://invalid",
+			args:    []string{td},
+			nametable: map[string][]*ChooseFile{
+				"a.txt": {{Root: td, Name: "a.txt", ModTime: time.Unix(1, 0), UncompressedSize: 3}},
+			},
+		}
+		jobs := make(chan CompressWork, 1)
+		sm := SiteMapRoot{}
+		if err := cmd.compress_process(&sm, zip.NewWriter(&bytes.Buffer{}), jobs); err != nil {
+			t.Logf("compress_process ended with %v (expected after logging the bad URL)", err)
+		}
+	})
+	t.Run("choose error", func(t *testing.T) {
+		cmd := ZipCmd{
+			method: zip.Deflate,
+			nametable: map[string][]*ChooseFile{
+				"a.txt": {
+					{Root: filepath.Join(t.TempDir(), "missing1"), Name: "a.txt"},
+					{Root: filepath.Join(t.TempDir(), "missing2"), Name: "a.txt"},
+				},
+			},
+		}
+		jobs := make(chan CompressWork, 1)
+		sm := SiteMapRoot{}
+		if err := cmd.compress_process(&sm, zip.NewWriter(&bytes.Buffer{}), jobs); err == nil {
+			t.Fatal("expected a choose error")
+		}
+	})
+	t.Run("nil target", func(t *testing.T) {
+		cmd := ZipCmd{
+			method:    zip.Deflate,
+			nametable: map[string][]*ChooseFile{"x.txt": {nil}},
+		}
+		jobs := make(chan CompressWork, 1)
+		sm := SiteMapRoot{}
+		if err := cmd.compress_process(&sm, zip.NewWriter(&bytes.Buffer{}), jobs); err == nil {
+			t.Fatal("expected an error for a nil candidate")
+		}
+	})
+	t.Run("progress", func(t *testing.T) {
+		td := t.TempDir()
+		if err := os.WriteFile(filepath.Join(td, "a.txt"), []byte("abc"), 0o600); err != nil {
+			t.Fatal("write", err)
+		}
+		cmd := ZipCmd{
+			method:   zip.Deflate,
+			Progress: true,
+			nametable: map[string][]*ChooseFile{
+				"a.txt": {{Root: td, Name: "a.txt", ModTime: time.Unix(1, 0), UncompressedSize: 3}},
+			},
+		}
+		oldStderr := os.Stderr
+		devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal("open devnull", err)
+		}
+		defer devnull.Close()
+		os.Stderr = devnull
+		defer func() { os.Stderr = oldStderr }()
+		jobs := make(chan CompressWork, 1)
+		sm := SiteMapRoot{}
+		if err := cmd.compress_process(&sm, zip.NewWriter(&bytes.Buffer{}), jobs); err != nil {
+			t.Fatal("compress_process", err)
+		}
+		if len(jobs) != 1 {
+			t.Fatalf("jobs = %d, want 1", len(jobs))
+		}
+	})
+}
+
+func TestZipCmdGenerateSitemapWriteErrors(t *testing.T) {
+	t.Parallel()
+	t.Run("create header error", func(t *testing.T) {
+		zw := zip.NewWriter(&failWriter{failAfter: 0})
+		pad, err := zw.CreateHeader(&zip.FileHeader{Name: "pad", Method: zip.Store})
+		if err != nil {
+			t.Fatal("create pad", err)
+		}
+		if _, err := pad.Write(make([]byte, 4030)); err != nil {
+			t.Fatal("write pad", err)
+		}
+		cmd := ZipCmd{SiteMap: "https://example.com"}
+		root := SiteMapRoot{}
+		if err := root.initialize(); err != nil {
+			t.Fatal("init", err)
+		}
+		if err := cmd.generate_sitemap(&root, zw); err == nil {
+			t.Fatal("expected CreateHeader error")
+		}
+	})
+	t.Run("write body error", func(t *testing.T) {
+		zw := zip.NewWriter(&failWriter{failAfter: 0})
+		cmd := ZipCmd{SiteMap: "https://example.com"}
+		root := SiteMapRoot{}
+		if err := root.initialize(); err != nil {
+			t.Fatal("init", err)
+		}
+		root.SiteList = []*SiteURL{{URL: strings.Repeat("a", 5000), UpdatedAt: time.Unix(1, 0)}}
+		if err := cmd.generate_sitemap(&root, zw); err == nil {
+			t.Fatal("expected write error")
+		}
+	})
+}
+
 func TestCloseZipIOs(t *testing.T) {
 	t.Parallel()
 	errA := errors.New("close a failed")

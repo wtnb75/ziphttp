@@ -17,6 +17,29 @@ func TestSiteMapInitialize(t *testing.T) {
 	}
 }
 
+func TestSiteMapReorderLeftovers(t *testing.T) {
+	t.Parallel()
+	sm := &SiteMapRoot{}
+	if err := sm.initialize(); err != nil {
+		t.Fatal("initialize", err)
+	}
+	for _, name := range []string{"c.txt", "a.txt", "b.txt"} {
+		if err := sm.AddFile("https://example.com", "index.html", name, time.Unix(1, 0)); err != nil {
+			t.Fatal("add", name, err)
+		}
+	}
+	sm.reorder([]string{"b.txt"})
+	want := []string{"b.txt", "a.txt", "c.txt"}
+	if len(sm.SiteList) != len(want) {
+		t.Fatalf("SiteList length = %d, want %d", len(sm.SiteList), len(want))
+	}
+	for i, name := range want {
+		if sm.SiteList[i].name != name {
+			t.Errorf("SiteList[%d].name = %q, want %q", i, sm.SiteList[i].name, name)
+		}
+	}
+}
+
 func TestSiteMapAddFileAndLastMod(t *testing.T) {
 	t.Parallel()
 	sm := &SiteMapRoot{}

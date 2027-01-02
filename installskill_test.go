@@ -66,6 +66,61 @@ func TestExpandHome(t *testing.T) {
 	}
 }
 
+func TestExpandHomeTilde(t *testing.T) {
+	res, err := expandHome("~")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res == "" || strings.Contains(res, "~") {
+		t.Errorf("expandHome(\"~\") = %q", res)
+	}
+}
+
+func TestExpandHomeError(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	if _, err := expandHome("~/abc"); err == nil {
+		t.Error("expected an error when the home directory is not defined")
+	}
+	cmd := InstallSkillCmd{Name: "ziphttp", DestBase: "~"}
+	if err := cmd.Execute(nil); err == nil {
+		t.Error("expected Execute to fail when the home directory is not defined")
+	}
+}
+
+func TestInstallSkillEmptyEmbeddedSkill(t *testing.T) {
+	orig := embeddedSkillMD
+	embeddedSkillMD = ""
+	t.Cleanup(func() { embeddedSkillMD = orig })
+	cmd := InstallSkillCmd{Name: "ziphttp", DestBase: filepath.Join(t.TempDir(), "skills")}
+	if err := cmd.Execute(nil); err == nil {
+		t.Error("expected an error when the embedded skill is empty")
+	}
+}
+
+func TestInstallSkillMkdirError(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(base, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := InstallSkillCmd{Name: "ziphttp", DestBase: base}
+	if err := cmd.Execute(nil); err == nil {
+		t.Error("expected an error when the destination base is a file")
+	}
+}
+
+func TestInstallSkillWriteError(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "skills")
+	skillDir := filepath.Join(base, "ziphttp", "SKILL.md")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := InstallSkillCmd{Name: "ziphttp", DestBase: base, Force: true}
+	if err := cmd.Execute(nil); err == nil {
+		t.Error("expected an error when SKILL.md is a directory")
+	}
+}
+
 func TestInstallSkillInvalidNames(t *testing.T) {
 	tests := []struct {
 		name       string
