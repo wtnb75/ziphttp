@@ -77,6 +77,17 @@ from the first input, so files removed from the later inputs are left out:
 ziphttp zip -f site.zip --delete old/ new/
 ```
 
+## Sitemap
+
+`zip --sitemap URL` writes a `sitemap.xml` listing every entry. `--index` sets
+the index filename whose URL suffix is dropped from the sitemap URLs (default:
+`index.html`); use the same value as the `webserver --index` that serves the
+archive.
+
+```sh
+ziphttp zip -f site.zip --sitemap https://example.com/ --index top.html public/
+```
+
 ## OpenTelemetry
 
 `--opentelemetry` adds OpenTelemetry tracing to the web server. The option only
