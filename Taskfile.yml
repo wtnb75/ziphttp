@@ -2,9 +2,6 @@
 
 version: "3"
 
-vars:
-  GREETING: Hello, world!
-
 tasks:
   default:
     desc: list tasks
@@ -43,8 +40,8 @@ tasks:
   scan:
     desc: scan code
     cmds:
-      - ~/go/bin/govulncheck ./...
-      - ~/go/bin/gosec ./...
+      - govulncheck ./...
+      - gosec ./...
 
   update:
     desc: update deps

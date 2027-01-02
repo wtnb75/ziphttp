@@ -1,7 +1,7 @@
 *.zip
 *.tar
 *.sh
-ziphttp
+/ziphttp
 cover.html
 cover.out
 report.json

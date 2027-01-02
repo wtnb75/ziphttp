@@ -53,6 +53,14 @@ from docker
 # docker pull ghcr.io/wtnb75/ziphttp:main
 ```
 
+The container runs as the non-root user `65534:65534`. When a bind mount needs
+write access and the permissions are not enough, pass `--user` with the owner
+of the mount:
+
+```sh
+# docker run --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/wtnb75/ziphttp:main zip -f /data/site.zip /data/public
+```
+
 ## Quick start
 
 ```sh

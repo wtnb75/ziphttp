@@ -3,5 +3,6 @@ ADD . /app/
 RUN cd /app && go build -o ziphttp
 
 FROM scratch
-COPY --from=build /app/ziphttp /
+COPY --chmod=755 --from=build /app/ziphttp /
+USER 65534:65534
 ENTRYPOINT ["/ziphttp"]
