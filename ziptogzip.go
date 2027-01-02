@@ -61,6 +61,12 @@ func safeOutputPath(baseDir, name string) (string, error) {
 	return targetAbs, nil
 }
 
+// newTarOutput creates the tar output file. Tests replace it to inject close
+// failures.
+var newTarOutput = func(name string) (io.WriteCloser, error) {
+	return os.Create(name)
+}
+
 type ZiptoGzip struct {
 	All       bool   `short:"a" long:"all" description:"extract non-deflate file too"`
 	Tar       string `short:"t" long:"tar" description:"create single .gz.tar"`
@@ -135,7 +141,7 @@ func (cmd *ZiptoGzip) Execute(args []string) (err error) {
 			tarfp = os.Stdout
 		} else {
 			slog.Debug("tar: output to file", "name", cmd.Tar)
-			tarfp, err = os.Create(string(cmd.Tar))
+			tarfp, err = newTarOutput(string(cmd.Tar))
 			if err != nil {
 				slog.Error("open tar", "name", cmd.Tar, "error", err)
 				return err
