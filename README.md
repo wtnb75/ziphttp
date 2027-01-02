@@ -65,6 +65,15 @@ ziphttp webserver -f your-zip.zip --autoreload
 kill -HUP <pid>
 ```
 
+## OpenTelemetry
+
+`--opentelemetry` adds OpenTelemetry tracing to the web server. The option only
+works in binaries built with `-tags otel`; without the tag it is unsupported.
+If initializing OpenTelemetry fails (including the unsupported build), the
+server logs an error saying that observability is disabled and keeps serving
+without tracing. Reaching the collector is not checked at startup, so an
+unreachable collector does not stop the server.
+
 ## Documentation
 
 Detailed documentation is in the [wiki](https://github.com/wtnb75/ziphttp/wiki):
