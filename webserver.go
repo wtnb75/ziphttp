@@ -892,7 +892,7 @@ func (cmd *WebServer) Execute(args []string) (err error) {
 	if cmd.OpenTelemetry {
 		stop, handler, err := cmd.init_otel(&cmd.handler, "ziphttp")
 		if err != nil {
-			slog.Warn("opentelemetry initialize failed", "error", err)
+			slog.Error("opentelemetry initialize failed, observability disabled", "error", err)
 			http.Handle("/", &cmd.handler)
 		} else {
 			defer stop()
