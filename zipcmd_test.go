@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2140,6 +2141,97 @@ func TestZipCmdChooseLastUnreadableCandidate(t *testing.T) {
 	}
 }
 
+func TestZipCmdChooseLastDuplicateEntries(t *testing.T) {
+	orig_global := globalOption
+	orig_logger := slog.Default()
+	t.Cleanup(func() {
+		globalOption = orig_global
+		slog.SetDefault(orig_logger)
+	})
+
+	dir := t.TempDir()
+	dupZip := filepath.Join(dir, "dup.zip")
+	zf, err := os.Create(dupZip)
+	if err != nil {
+		t.Fatal("create dup.zip", err)
+	}
+	zw := zip.NewWriter(zf)
+	for _, content := range []string{"first", "second"} {
+		fw, err := zw.CreateHeader(&zip.FileHeader{Name: "a.txt", Method: zip.Deflate})
+		if err != nil {
+			t.Fatal("create a.txt entry", err)
+		}
+		if _, err := fw.Write([]byte(content)); err != nil {
+			t.Fatal("write a.txt entry", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close dup.zip writer", err)
+	}
+	if err := zf.Close(); err != nil {
+		t.Fatal("close dup.zip", err)
+	}
+
+	otherDir := filepath.Join(dir, "other")
+	if err := os.Mkdir(otherDir, 0o755); err != nil {
+		t.Fatal("mkdir other", err)
+	}
+	if err := os.WriteFile(filepath.Join(otherDir, "a.txt"), []byte("other"), 0o600); err != nil {
+		t.Fatal("write other/a.txt", err)
+	}
+
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "other then dup", args: []string{otherDir, dupZip}, want: "second"},
+		{name: "dup then other", args: []string{dupZip, otherDir}, want: "other"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logbuf bytes.Buffer
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logbuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			output := filepath.Join(t.TempDir(), "output.zip")
+			globalOption.Self = false
+			globalOption.Archive = flags.Filename(output)
+			cmd := ZipCmd{Last: true, StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+			if err := cmd.Execute(tt.args); err != nil {
+				t.Fatal("Execute", err)
+			}
+			zr, err := zip.OpenReader(output)
+			if err != nil {
+				t.Fatal("open output", err)
+			}
+			defer zr.Close()
+			var chosen *zip.File
+			for _, f := range zr.File {
+				if f.Name == "a.txt" {
+					chosen = f
+				}
+			}
+			if chosen == nil {
+				t.Fatalf("a.txt not found in output: %v", zr.File)
+			}
+			rc, err := chosen.Open()
+			if err != nil {
+				t.Fatal("open entry", err)
+			}
+			defer rc.Close()
+			data, err := io.ReadAll(rc)
+			if err != nil {
+				t.Fatal("read entry", err)
+			}
+			if string(data) != tt.want {
+				t.Errorf("a.txt content = %q, want %q", data, tt.want)
+			}
+			if strings.Contains(logbuf.String(), "root not found") {
+				t.Errorf("unexpected log: %s", logbuf.String())
+			}
+		})
+	}
+}
+
 // checkArchiveNames verifies that every name is a slash-separated relative
 // path without "." or ".." elements.
 func checkArchiveNames(t *testing.T, names []string) {
@@ -2562,23 +2654,21 @@ func TestZipCmdExecutePrepareOutputError(t *testing.T) {
 }
 
 func TestZipCmdCompressProcessErrorBranches(t *testing.T) {
-	t.Run("last root not found", func(t *testing.T) {
-		td := t.TempDir()
-		if err := os.WriteFile(filepath.Join(td, "a.txt"), []byte("abc"), 0o600); err != nil {
-			t.Fatal("write", err)
-		}
+	t.Run("last choose error", func(t *testing.T) {
 		cmd := ZipCmd{
-			method:  zip.Deflate,
-			Last:    true,
-			BaseURL: "https://example.com",
+			method: zip.Deflate,
+			Last:   true,
 			nametable: map[string][]*ChooseFile{
-				"a.txt": {{Root: td, Name: "a.txt", ModTime: time.Unix(1, 0), UncompressedSize: 3}},
+				"a.txt": {
+					{Root: filepath.Join(t.TempDir(), "missing1"), Name: "a.txt"},
+					{Root: filepath.Join(t.TempDir(), "missing2"), Name: "a.txt"},
+				},
 			},
 		}
 		jobs := make(chan CompressWork, 1)
 		sm := SiteMapRoot{}
 		if err := cmd.compress_process(&sm, zip.NewWriter(&bytes.Buffer{}), jobs); err == nil {
-			t.Fatal("expected an error for an unmatched candidate")
+			t.Fatal("expected a choose error")
 		}
 	})
 	t.Run("last invalid baseurl", func(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"sync"
 
 	"github.com/schollz/progressbar/v3"
@@ -435,15 +436,6 @@ func (cmd *ZipCmd) generate_sitemap(root *SiteMapRoot, zipwr *zip.Writer) error 
 	return nil
 }
 
-// matchesArg reports whether cf was collected from the input argument arg.
-// For a single file input, Root is the parent directory and Name is the file name.
-func matchesArg(cf *ChooseFile, arg string) bool {
-	if cf.Root == arg {
-		return true
-	}
-	return cf.Root == filepath.Dir(arg) && cf.Name == filepath.Base(arg)
-}
-
 func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Writer, jobs chan CompressWork) (err error) {
 	type processEntry struct {
 		name   string
@@ -456,18 +448,13 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 		if cmd.NoCRC {
 			target = ChooseFromNoCRC(v)
 		} else if cmd.Last {
-			vv := make([]*ChooseFile, 0)
-			for _, i := range cmd.args {
-				for _, cf := range v {
-					if matchesArg(cf, i) {
-						vv = append(vv, cf)
-						break
-					}
-				}
-			}
-			if len(vv) != len(v) {
-				slog.Error("root not found?", "args", cmd.args, "vv", vv, "v", v)
-			}
+			// Order the candidates by input argument, keeping the collection
+			// order within one input so a later same-name entry wins.
+			vv := make([]*ChooseFile, len(v))
+			copy(vv, v)
+			sort.SliceStable(vv, func(i, j int) bool {
+				return vv[i].ArgIndex < vv[j].ArgIndex
+			})
 			baseurl, err := url.JoinPath(cmd.BaseURL, k)
 			if err != nil {
 				slog.Error("cannot join url", "baseurl", cmd.BaseURL, "path", k, "error", err)
