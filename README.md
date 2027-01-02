@@ -77,6 +77,13 @@ from the first input, so files removed from the later inputs are left out:
 ziphttp zip -f site.zip --delete old/ new/
 ```
 
+## Entry order
+
+`zip` and `zipsort` sort entries by name when `--sort-by` is omitted or `none`.
+`--reverse` reverses the order. With `--sort-by time`, `usize` or `csize`,
+entries that have the same value are sorted by name in ascending order. Entries
+in `sitemap.xml` use the same order, so the output is the same on every run.
+
 ## Sitemap
 
 `zip --sitemap URL` writes a `sitemap.xml` listing every entry. `--index` sets

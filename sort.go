@@ -1,7 +1,7 @@
 package main
 
 import (
-	"log/slog"
+	"cmp"
 	"sort"
 	"time"
 )
@@ -14,28 +14,33 @@ type entrySortKey struct {
 	csize    uint64
 }
 
-// sortEntries sorts items in place by sortBy. All keys sort ascending and
-// reverse flips the order. An empty or unknown sortBy keeps the order.
+// sortEntries sorts items in place by sortBy. Keys sort ascending and reverse
+// flips the order of the main key. An empty or "none" sortBy sorts by name.
+// Entries with the same main key are sorted by name in ascending order.
 func sortEntries[T any](items []T, sortBy string, reverse bool, key func(T) entrySortKey) {
-	var less func(a, b entrySortKey) bool
+	var cmpKey func(a, b entrySortKey) int
 	switch sortBy {
-	case "name":
-		less = func(a, b entrySortKey) bool { return a.name < b.name }
 	case "time":
-		less = func(a, b entrySortKey) bool { return a.modified.Before(b.modified) }
+		cmpKey = func(a, b entrySortKey) int { return a.modified.Compare(b.modified) }
 	case "usize":
-		less = func(a, b entrySortKey) bool { return a.usize < b.usize }
+		cmpKey = func(a, b entrySortKey) int { return cmp.Compare(a.usize, b.usize) }
 	case "csize":
-		less = func(a, b entrySortKey) bool { return a.csize < b.csize }
-	default: // "", "none"
-		slog.Info("no sort")
-		return
+		cmpKey = func(a, b entrySortKey) int { return cmp.Compare(a.csize, b.csize) }
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		ka, kb := key(items[i]), key(items[j])
-		if reverse {
-			return less(kb, ka)
+		if cmpKey == nil {
+			if reverse {
+				return ka.name > kb.name
+			}
+			return ka.name < kb.name
 		}
-		return less(ka, kb)
+		if c := cmpKey(ka, kb); c != 0 {
+			if reverse {
+				return c > 0
+			}
+			return c < 0
+		}
+		return ka.name < kb.name
 	})
 }
