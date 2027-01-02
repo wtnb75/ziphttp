@@ -128,12 +128,18 @@ func ArchiveOffset(archivefile string) (int64, error) {
 		slog.Error("open zip", "name", archivefile, "error", err)
 		return 0, err
 	}
+	return archiveOffset(fp, zr, archivefile)
+}
+
+// archiveOffset returns the offset of the first local file header in zr, which
+// is read from r. It returns 0 when zr has no entries.
+func archiveOffset(r io.ReaderAt, zr *zip.Reader, archivefile string) (int64, error) {
 	if len(zr.File) == 0 {
 		return 0, nil
 	}
 	var base int64 = -1
 	for _, f := range zr.File {
-		off, err := localHeaderOffset(fp, f)
+		off, err := localHeaderOffset(r, f)
 		if err != nil {
 			slog.Error("local header offset", "name", archivefile, "file", f.Name, "error", err)
 			return 0, err

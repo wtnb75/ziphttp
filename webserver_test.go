@@ -1453,6 +1453,21 @@ func TestReadArchiveBytesErrors(t *testing.T) {
 	}
 }
 
+func TestReadMemoryArchiveErrors(t *testing.T) {
+	t.Parallel()
+	if _, err := readMemoryArchive("/no/such/archive.zip"); err == nil {
+		t.Error("expected error for a missing archive")
+	}
+	if _, err := readMemoryArchive(writeTempArchive(t, []byte("not a zip"))); err == nil {
+		t.Error("expected error for an invalid archive")
+	}
+	broken := buildRawZip(t, []rawZipEntry{{name: "a.txt", content: []byte("a")}}, nil)
+	copy(broken[0:4], []byte{0, 0, 0, 0})
+	if _, err := readMemoryArchive(writeTempArchive(t, broken)); err == nil {
+		t.Error("expected error for a broken local header")
+	}
+}
+
 func initTestHandler(t *testing.T, path string, inmemory bool) *ZipHandler {
 	t.Helper()
 	h := &ZipHandler{indexname: "index.html"}
@@ -1537,6 +1552,43 @@ func TestInMemoryServeEmptyZip(t *testing.T) {
 	t.Parallel()
 	data := buildStoredZip(t, "")
 	path := writeTempArchive(t, data)
+	for _, inmemory := range []bool{false, true} {
+		name := "file"
+		if inmemory {
+			name = "memory"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := initTestHandler(t, path, inmemory)
+			if len(h.currentMethodmap()) != 0 {
+				t.Errorf("methodmap length = %d, want 0", len(h.currentMethodmap()))
+			}
+		})
+	}
+}
+
+func TestInMemoryEmptyPrefixedZip(t *testing.T) {
+	t.Parallel()
+	zipBytes := buildStoredZip(t, "")
+	if len(zipBytes) != 22 {
+		t.Fatalf("empty zip length = %d, want 22", len(zipBytes))
+	}
+	prefix := bytes.Repeat([]byte("MZ-executable-prefix-"), 256)
+	path := writeTempArchive(t, append(append([]byte{}, prefix...), zipBytes...))
+	buf, err := readMemoryArchive(path)
+	if err != nil {
+		t.Fatal("readMemoryArchive", err)
+	}
+	if len(buf) > len(zipBytes) {
+		t.Errorf("in-memory bytes = %d, want <= %d", len(buf), len(zipBytes))
+	}
+	zf, err := NewZipFileBytes(buf)
+	if err != nil {
+		t.Fatal("NewZipFileBytes", err)
+	}
+	if zf.Files() != 0 {
+		t.Errorf("files = %d, want 0", zf.Files())
+	}
 	for _, inmemory := range []bool{false, true} {
 		name := "file"
 		if inmemory {

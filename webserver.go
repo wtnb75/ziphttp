@@ -765,12 +765,7 @@ func (h *ZipHandler) initialize(filenames []string, inmemory bool) error {
 	if inmemory {
 		bufs := make([][]byte, 0)
 		for _, filename := range filenames {
-			offs, err := ArchiveOffset(filename)
-			if err != nil {
-				slog.Error("archiveoffset", "file", filename, "error", err)
-				return err
-			}
-			buf, err := readArchiveBytes(filename, offs)
+			buf, err := readMemoryArchive(filename)
 			if err != nil {
 				return err
 			}
@@ -790,6 +785,45 @@ func (h *ZipHandler) initialize(filenames []string, inmemory bool) error {
 	return nil
 }
 
+// emptyZipArchive is a ZIP archive with no entries: only the end of central
+// directory record.
+var emptyZipArchive = []byte{
+	'P', 'K', 0x05, 0x06,
+	0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0,
+}
+
+// readMemoryArchive returns the bytes of filename to keep with --in-memory. An
+// archive with no entries is replaced by an empty ZIP without reading the file
+// body, so leading data before an empty ZIP is not held in memory.
+func readMemoryArchive(filename string) ([]byte, error) {
+	fp, err := os.Open(filename)
+	if err != nil {
+		slog.Error("open file to memory", "file", filename, "error", err)
+		return nil, err
+	}
+	defer fp.Close()
+	st, err := fp.Stat()
+	if err != nil {
+		slog.Error("stat archive", "file", filename, "error", err)
+		return nil, err
+	}
+	zr, err := zip.NewReader(fp, st.Size())
+	if err != nil {
+		slog.Error("open zip", "file", filename, "error", err)
+		return nil, err
+	}
+	if len(zr.File) == 0 {
+		return emptyZipArchive, nil
+	}
+	offset, err := archiveOffset(fp, zr, filename)
+	if err != nil {
+		return nil, err
+	}
+	return readArchiveBytesFrom(fp, filename, offset)
+}
+
 // readArchiveBytes reads the file from offset to the end, so a ZIP appended to
 // leading data such as an executable keeps only the archive part in memory.
 func readArchiveBytes(filename string, offset int64) ([]byte, error) {
@@ -799,6 +833,10 @@ func readArchiveBytes(filename string, offset int64) ([]byte, error) {
 		return nil, err
 	}
 	defer fp.Close()
+	return readArchiveBytesFrom(fp, filename, offset)
+}
+
+func readArchiveBytesFrom(fp *os.File, filename string, offset int64) ([]byte, error) {
 	if offset != 0 {
 		if _, err := fp.Seek(offset, io.SeekStart); err != nil {
 			slog.Error("seek", "file", filename, "offset", offset, "error", err)
