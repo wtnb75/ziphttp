@@ -368,6 +368,24 @@ func (cmd *ZipCmd) boot_workers(wgp *sync.WaitGroup, cerr *compressError) (jobs 
 	return
 }
 
+// closeZipIOs closes every ZipIO and returns the first error. Closing an
+// already closed ZipIO is not an error.
+func closeZipIOs(ios []ZipIO) error {
+	var firstErr error
+	for i, z := range ios {
+		if z == nil {
+			continue
+		}
+		if err := z.Close(); err != nil {
+			slog.Error("close zipio", "index", i, "zipio", z, "error", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
 func (cmd *ZipCmd) generate_sitemap(root *SiteMapRoot, zipwr *zip.Writer) error {
 	if cmd.SiteMap != "" {
 		slog.Info("generating sitemap", "num", len(root.SiteList))
@@ -540,6 +558,13 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 			}
 		}()
 	}
+	// Registered after the tempdir cleanup so all ZipIO files are closed
+	// before the temporary directory is removed.
+	defer func() {
+		if cerr := closeZipIOs(cmd.zipios); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
 	if err != nil {
 		slog.Error("boot workers", "error", err)
 		if jobs != nil {

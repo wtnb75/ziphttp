@@ -1974,3 +1974,97 @@ func TestZipCmdExplicitArchiveOverridesEnv(t *testing.T) {
 		t.Error("ZIPHTTP_ARCHIVE archive was modified")
 	}
 }
+
+type fakeZipIO struct {
+	name     string
+	closeErr error
+	order    *[]string
+}
+
+func (z *fakeZipIO) Reader() (*zip.Reader, error) { return nil, nil }
+func (z *fakeZipIO) Writer() (*zip.Writer, error) { return nil, nil }
+func (z *fakeZipIO) Close() error {
+	if z.order != nil {
+		*z.order = append(*z.order, z.name)
+	}
+	return z.closeErr
+}
+func (z *fakeZipIO) String() string { return z.name }
+
+func TestCloseZipIOs(t *testing.T) {
+	t.Parallel()
+	errA := errors.New("close a failed")
+	var order []string
+	ios := []ZipIO{
+		nil,
+		&fakeZipIO{name: "a", closeErr: errA, order: &order},
+		&fakeZipIO{name: "b", order: &order},
+	}
+	err := closeZipIOs(ios)
+	if !errors.Is(err, errA) {
+		t.Errorf("closeZipIOs error = %v, want %v", err, errA)
+	}
+	if got := strings.Join(order, ","); got != "a,b" {
+		t.Errorf("close order = %q, want %q", got, "a,b")
+	}
+}
+
+func TestZipCmdExecuteClosesZipIOs(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	tests := []struct {
+		name    string
+		baseURL string
+		wantErr bool
+	}{
+		{name: "success"},
+		{name: "compress error", baseURL: "http://example.com/%zz", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			globalOption.Self = false
+			input := t.TempDir()
+			if err := os.WriteFile(filepath.Join(input, "a.txt"), []byte("hello"), 0o600); err != nil {
+				t.Fatal("write input", err)
+			}
+			globalOption.Archive = flags.Filename(filepath.Join(t.TempDir(), "out.zip"))
+			cmd := ZipCmd{
+				StripRoot: true,
+				Method:    "deflate",
+				Level:     -1,
+				Parallel:  2,
+				InMemory:  false,
+				SortBy:    "none",
+				BaseURL:   tc.baseURL,
+			}
+			err := cmd.Execute([]string{input})
+			if tc.wantErr && err == nil {
+				t.Fatal("expected Execute to fail")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatal("Execute", err)
+			}
+			if len(cmd.zipios) == 0 {
+				t.Fatal("no ZipIO was created")
+			}
+			tmpdir := ""
+			for i, z := range cmd.zipios {
+				fz, ok := z.(*FileZip)
+				if !ok {
+					t.Fatalf("ZipIO %d is %T, want *FileZip", i, z)
+				}
+				if fz.fp != nil {
+					t.Errorf("ZipIO %d was not closed", i)
+				}
+				if tmpdir == "" {
+					tmpdir = filepath.Dir(fz.name)
+				}
+			}
+			if _, err := os.Stat(tmpdir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("temp dir %s still exists: %v", tmpdir, err)
+			}
+		})
+	}
+}

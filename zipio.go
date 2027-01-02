@@ -23,7 +23,7 @@ func NewFileZip(name string) *FileZip {
 	return &FileZip{name: name}
 }
 
-func (f FileZip) Reader() (*zip.Reader, error) {
+func (f *FileZip) Reader() (*zip.Reader, error) {
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
@@ -32,14 +32,20 @@ func (f FileZip) Reader() (*zip.Reader, error) {
 		return nil, err
 	}
 	f.fp = fp
-	st, err := f.fp.Stat()
+	st, err := fp.Stat()
 	if err != nil {
+		_ = f.Close()
 		return nil, err
 	}
-	return zip.NewReader(f.fp, st.Size())
+	zr, err := zip.NewReader(fp, st.Size())
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return zr, nil
 }
 
-func (f FileZip) Writer() (*zip.Writer, error) {
+func (f *FileZip) Writer() (*zip.Writer, error) {
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
@@ -48,17 +54,19 @@ func (f FileZip) Writer() (*zip.Writer, error) {
 		return nil, err
 	}
 	f.fp = fp
-	return zip.NewWriter(f.fp), nil
+	return zip.NewWriter(fp), nil
 }
 
-func (f FileZip) Close() error {
-	if f.fp != nil {
-		return f.fp.Close()
+func (f *FileZip) Close() error {
+	fp := f.fp
+	f.fp = nil
+	if fp != nil {
+		return fp.Close()
 	}
 	return nil
 }
 
-func (f FileZip) String() string {
+func (f *FileZip) String() string {
 	return "file:" + f.name
 }
 
