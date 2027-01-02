@@ -318,6 +318,51 @@ func TestZipSortExecuteOrder(t *testing.T) {
 	}
 }
 
+func TestZipSortExecuteOrderDefaultAndTies(t *testing.T) {
+	oldArchive := globalOption.Archive
+	oldSelf := globalOption.Self
+	defer func() {
+		globalOption.Archive = oldArchive
+		globalOption.Self = oldSelf
+	}()
+	globalOption.Self = false
+
+	inzip := filepath.Join(t.TempDir(), "in.zip")
+	mod := time.Unix(1000, 0)
+	writeSortTestZip(t, inzip, []zipSortTestEntry{
+		{name: "c.txt", content: "CCC", mod: mod},
+		{name: "a.txt", content: "AAA", mod: mod},
+		{name: "b.txt", content: "BBB", mod: mod},
+	})
+	tests := []struct {
+		name     string
+		cmd      ZipSort
+		expected []string
+	}{
+		{name: "default sorts by name", cmd: ZipSort{}, expected: []string{"a.txt", "b.txt", "c.txt"}},
+		{name: "none sorts by name", cmd: ZipSort{SortBy: "none"}, expected: []string{"a.txt", "b.txt", "c.txt"}},
+		{name: "default reverse sorts by name desc", cmd: ZipSort{Reverse: true}, expected: []string{"c.txt", "b.txt", "a.txt"}},
+		{name: "time ties by name", cmd: ZipSort{SortBy: "time"}, expected: []string{"a.txt", "b.txt", "c.txt"}},
+		{name: "usize ties by name", cmd: ZipSort{SortBy: "usize"}, expected: []string{"a.txt", "b.txt", "c.txt"}},
+		{name: "csize ties by name", cmd: ZipSort{SortBy: "csize"}, expected: []string{"a.txt", "b.txt", "c.txt"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 3 {
+				outzip := filepath.Join(t.TempDir(), "out.zip")
+				globalOption.Archive = flags.Filename(outzip)
+				if err := tc.cmd.Execute([]string{inzip}); err != nil {
+					t.Fatal("execute", err)
+				}
+				got := readZipNamesInOrder(t, outzip)
+				if len(got) != len(tc.expected) || strings.Join(got, ",") != strings.Join(tc.expected, ",") {
+					t.Fatalf("order = %v, want %v", got, tc.expected)
+				}
+			}
+		})
+	}
+}
+
 func TestZipSortExecuteStripPrefix(t *testing.T) {
 	oldArchive := globalOption.Archive
 	oldSelf := globalOption.Self

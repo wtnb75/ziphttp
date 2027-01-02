@@ -33,11 +33,11 @@ func (cmd *ZipList) Execute(args []string) (err error) {
 	}
 	for _, i := range zipfile.File {
 		pfx := "?"
-		if i.FileInfo().IsDir() {
-			pfx = "/"
-		}
 		if v, ok := typemap[i.Method]; ok {
 			pfx = v
+		}
+		if i.FileInfo().IsDir() {
+			pfx = "/"
 		}
 		fmt.Println(pfx, i.Name, i.CompressedSize64, i.UncompressedSize64, i.Comment)
 	}

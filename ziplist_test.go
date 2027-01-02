@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,41 @@ func TestZipList(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "S 512b.txt") {
 		t.Error("not found 512b", stdout)
+	}
+}
+
+func TestZipListDirectoryMarker(t *testing.T) {
+	dirpath := filepath.Join(t.TempDir(), "in.zip")
+	f, err := os.Create(dirpath)
+	if err != nil {
+		t.Fatal("create", err)
+	}
+	zw := zip.NewWriter(f)
+	dirHeader := &zip.FileHeader{Name: "dir/", Method: zip.Deflate}
+	dirHeader.SetMode(os.ModeDir | 0o755)
+	if _, err := zw.CreateHeader(dirHeader); err != nil {
+		t.Fatal("create dir header", err)
+	}
+	fileHeader := &zip.FileHeader{Name: "dir/file.txt", Method: zip.Deflate}
+	w, err := zw.CreateHeader(fileHeader)
+	if err != nil {
+		t.Fatal("create file header", err)
+	}
+	if _, err := w.Write([]byte("hello")); err != nil {
+		t.Fatal("write file", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close writer", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal("close file", err)
+	}
+	stdout, _ := runcmd_test(t, []string{"ziphttp", "ziplist", "-f", dirpath}, 0)
+	if !strings.Contains(stdout, "/ dir/") {
+		t.Errorf("directory entry should be marked with /: %q", stdout)
+	}
+	if !strings.Contains(stdout, "D dir/file.txt") {
+		t.Errorf("file entry should keep the compression method marker: %q", stdout)
 	}
 }
 

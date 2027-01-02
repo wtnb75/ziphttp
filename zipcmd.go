@@ -444,19 +444,12 @@ func matchesArg(cf *ChooseFile, arg string) bool {
 }
 
 func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Writer, jobs chan CompressWork) (err error) {
-	selected := make(map[string]int, 0)
-	var bar *progressbar.ProgressBar
-	if cmd.Progress {
-		bar = progressbar.Default(int64(len(cmd.nametable)), string(globalOption.Archive))
-		defer bar.Close()
+	type processEntry struct {
+		name   string
+		target *ChooseFile
 	}
+	entries := make([]processEntry, 0, len(cmd.nametable))
 	for k, v := range cmd.nametable {
-		if bar != nil {
-			if err := bar.Add(1); err != nil {
-				slog.Error("progressbar error", "error", err)
-				bar = nil
-			}
-		}
 		slog.Debug("process", "name", k, "num", len(v))
 		var target *ChooseFile
 		if cmd.NoCRC {
@@ -496,6 +489,26 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 		}
 		if target == nil {
 			return fmt.Errorf("no candidate for %s", k)
+		}
+		entries = append(entries, processEntry{name: k, target: target})
+	}
+	// Sort before processing so the order of sitemap.xml is stable as well.
+	sortEntries(entries, cmd.SortBy, cmd.Reverse, func(e processEntry) entrySortKey {
+		return entrySortKey{name: e.name, modified: e.target.ModTime, usize: e.target.UncompressedSize, csize: e.target.CompressedSize}
+	})
+	selected := make(map[string]int, 0)
+	var bar *progressbar.ProgressBar
+	if cmd.Progress {
+		bar = progressbar.Default(int64(len(entries)), string(globalOption.Archive))
+		defer bar.Close()
+	}
+	for _, entry := range entries {
+		k, target := entry.name, entry.target
+		if bar != nil {
+			if err := bar.Add(1); err != nil {
+				slog.Error("progressbar error", "error", err)
+				bar = nil
+			}
 		}
 		slog.Debug("choose", "name", k, "root", target.Root, "name", target.Name)
 		if _, ok := selected[target.Root]; !ok {

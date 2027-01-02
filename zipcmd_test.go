@@ -796,6 +796,133 @@ func TestZipCmdSortByTimeOrder(t *testing.T) {
 	}
 }
 
+func TestZipCmdSortOrderDefaultAndTies(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	globalOption.Self = false
+
+	dir := t.TempDir()
+	mod := time.Unix(1000, 0)
+	for _, name := range []string{"c.txt", "a.txt", "b.txt"} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal("write input", err)
+		}
+		if err := os.Chtimes(path, mod, mod); err != nil {
+			t.Fatal("chtimes", err)
+		}
+	}
+	tests := []struct {
+		name    string
+		sortBy  string
+		reverse bool
+		want    []string
+	}{
+		{name: "default sorts by name", sortBy: "", want: []string{"a.txt", "b.txt", "c.txt"}},
+		{name: "none sorts by name", sortBy: "none", want: []string{"a.txt", "b.txt", "c.txt"}},
+		{name: "default reverse sorts by name desc", sortBy: "", reverse: true, want: []string{"c.txt", "b.txt", "a.txt"}},
+		{name: "time ties by name", sortBy: "time", want: []string{"a.txt", "b.txt", "c.txt"}},
+		{name: "usize ties by name", sortBy: "usize", want: []string{"a.txt", "b.txt", "c.txt"}},
+		{name: "csize ties by name", sortBy: "csize", want: []string{"a.txt", "b.txt", "c.txt"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 3 {
+				output := filepath.Join(t.TempDir(), "output.zip")
+				globalOption.Archive = flags.Filename(output)
+				cmd := ZipCmd{StripRoot: true, Method: "store", Level: -1, Parallel: 1, InMemory: true, SortBy: tc.sortBy, Reverse: tc.reverse}
+				if err := cmd.Execute([]string{dir}); err != nil {
+					t.Fatal("execute", err)
+				}
+				got := readZipNamesInOrder(t, output)
+				if len(got) != len(tc.want) || strings.Join(got, ",") != strings.Join(tc.want, ",") {
+					t.Fatalf("order = %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestZipCmdSiteMapOrderStable(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	globalOption.Self = false
+
+	dir := t.TempDir()
+	for _, name := range []string{"c.txt", "a/x.txt", "b.txt"} {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal("mkdir", err)
+		}
+		if err := os.WriteFile(path, []byte("hello "+name), 0o600); err != nil {
+			t.Fatal("write input", err)
+		}
+	}
+	const base = "https://example.com/"
+	asc := []string{base + "a/x.txt", base + "b.txt", base + "c.txt"}
+	desc := []string{base + "c.txt", base + "b.txt", base + "a/x.txt"}
+	tests := []struct {
+		name    string
+		sortBy  string
+		reverse bool
+		want    []string
+	}{
+		{name: "default sorts by name", want: asc},
+		{name: "none sorts by name", sortBy: "none", want: asc},
+		{name: "default reverse sorts by name desc", reverse: true, want: desc},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 3 {
+				output := filepath.Join(t.TempDir(), "output.zip")
+				globalOption.Archive = flags.Filename(output)
+				cmd := ZipCmd{StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: tc.sortBy, Reverse: tc.reverse, SiteMap: base}
+				if err := cmd.Execute([]string{dir}); err != nil {
+					t.Fatal("execute", err)
+				}
+				zr, err := zip.OpenReader(output)
+				if err != nil {
+					t.Fatal("open output", err)
+				}
+				var sitemapFile *zip.File
+				for _, zf := range zr.File {
+					if zf.Name == "sitemap.xml" {
+						sitemapFile = zf
+					}
+				}
+				if sitemapFile == nil {
+					zr.Close()
+					t.Fatal("no sitemap generated")
+				}
+				rc, err := sitemapFile.Open()
+				if err != nil {
+					zr.Close()
+					t.Fatal("open sitemap.xml", err)
+				}
+				var sm SiteMapRoot
+				if err := xml.NewDecoder(rc).Decode(&sm); err != nil {
+					rc.Close()
+					zr.Close()
+					t.Fatal("decode sitemap.xml", err)
+				}
+				rc.Close()
+				zr.Close()
+				got := make([]string, 0, len(sm.SiteList))
+				for _, u := range sm.SiteList {
+					got = append(got, u.URL)
+				}
+				if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+					t.Fatalf("sitemap URLs = %v, want %v", got, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestZipCmdSortFiles(t *testing.T) {
 	t.Parallel()
 	makeInput := func() []*zip.File {
@@ -820,13 +947,16 @@ func TestZipCmdSortFiles(t *testing.T) {
 	}{
 		{name: "name asc", sortBy: "name", reverse: false, expected: "abc"},
 		{name: "name desc", sortBy: "name", reverse: true, expected: "cba"},
+		{name: "default sorts by name", sortBy: "", reverse: false, expected: "abc"},
+		{name: "default desc", sortBy: "", reverse: true, expected: "cba"},
 		{name: "time asc", sortBy: "time", reverse: false, expected: "abc"},
 		{name: "time desc", sortBy: "time", reverse: true, expected: "cba"},
 		{name: "usize asc", sortBy: "usize", reverse: false, expected: "acb"},
 		{name: "usize desc", sortBy: "usize", reverse: true, expected: "bca"},
 		{name: "csize asc", sortBy: "csize", reverse: false, expected: "acb"},
 		{name: "csize desc", sortBy: "csize", reverse: true, expected: "bca"},
-		{name: "none", sortBy: "none", reverse: false, expected: "bac"},
+		{name: "none sorts by name", sortBy: "none", reverse: false, expected: "abc"},
+		{name: "none desc sorts by name desc", sortBy: "none", reverse: true, expected: "cba"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
