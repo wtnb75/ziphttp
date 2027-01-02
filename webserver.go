@@ -526,8 +526,11 @@ func conditional(r *http.Request, etag string, fi *zip.File) bool {
 	return false
 }
 
+// make_contenttype returns the media type given by an entry comment, or "" when
+// the comment is not a `type/subtype` media type. Comments without a slash are
+// not used as Content-Type.
 func make_contenttype(ctype string) string {
-	if mtype, param, err := mime.ParseMediaType(ctype); err == nil {
+	if mtype, param, err := mime.ParseMediaType(ctype); err == nil && strings.Contains(mtype, "/") {
 		return mime.FormatMediaType(mtype, param)
 	}
 	return ""

@@ -13,6 +13,13 @@ ziphttp is a lightweight and easy-to-use HTTP server that allows you to serve st
 - **Make single executable**: ziphttp can create a self-extracting zip with itself. The generated binary runs the web server using its own contents.
 - **Small footprint**: the container image is under 15MB.
 
+## Content-Type
+
+The `Content-Type` of a response comes from the ZIP entry's comment when the
+comment is a media type with a `type/subtype` form, such as
+`text/plain; charset=utf-8`. A comment without `/` (for example `hello` or
+`v1.0`) is ignored and the type is determined from the file extension.
+
 ## Installation
 
 from release: download a binary from [releases](https://github.com/wtnb75/ziphttp/releases)

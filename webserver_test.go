@@ -560,6 +560,94 @@ func TestHeaderInjection(t *testing.T) {
 	}
 }
 
+func TestMakeContentType(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"media type only", "text/plain", "text/plain"},
+		{"media type with parameter", "text/plain; charset=utf-8", "text/plain; charset=utf-8"},
+		{"media type with spaces", " image/png ", "image/png"},
+		{"single word without slash", "hello", ""},
+		{"version string without slash", "v1.0", ""},
+		{"empty", "", ""},
+		{"spaces only", "   ", ""},
+		{"missing subtype", "text/", ""},
+		{"missing type", "/plain", ""},
+		{"invalid parameter", "text/plain; charset", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := make_contenttype(tt.input); got != tt.want {
+				t.Errorf("make_contenttype(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+type commentZipEntry struct {
+	name    string
+	comment string
+}
+
+func makeCommentZip(t *testing.T, entries ...commentZipEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		fw, err := zw.CreateHeader(&zip.FileHeader{
+			Name:    e.name,
+			Method:  zip.Store,
+			Comment: e.comment,
+		})
+		if err != nil {
+			t.Fatal("create header", err)
+		}
+		if _, err := fw.Write([]byte("content")); err != nil {
+			t.Fatal("write entry", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal("close zip", err)
+	}
+	return buf.Bytes()
+}
+
+func TestServeHTTPContentTypeFromEntryComment(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		entry   string
+		comment string
+		want    string
+	}{
+		{"single word comment uses extension", "note.txt", "hello", "text/plain; charset=utf-8"},
+		{"version comment uses extension", "index.html", "v1.0", "text/html; charset=utf-8"},
+		{"media type comment overrides extension", "data.bin", "text/plain; charset=utf-8", "text/plain; charset=utf-8"},
+		{"plain media type comment", "data.bin", "application/json", "application/json"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			hdl := ZipHandler{indexname: "index.html"}
+			if err := hdl.initialize_memory([][]byte{makeCommentZip(t, commentZipEntry{name: tt.entry, comment: tt.comment})}); err != nil {
+				t.Fatal("initialize", err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "http://dummy.url.com/"+tt.entry, nil)
+			got := httptest.NewRecorder()
+			hdl.ServeHTTP(got, req)
+			if got.Code != http.StatusOK {
+				t.Fatal("status", got.Code)
+			}
+			if ctype := got.Result().Header.Get("Content-Type"); ctype != tt.want {
+				t.Errorf("Content-Type = %q, want %q", ctype, tt.want)
+			}
+		})
+	}
+}
+
 func TestGzipSuffixRequest(t *testing.T) {
 	t.Parallel()
 	hdl := ZipHandler{
