@@ -923,6 +923,88 @@ func TestZipCmdSiteMapOrderStable(t *testing.T) {
 	}
 }
 
+func TestZipCmdSiteMapOrderMatchesArchive(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	globalOption.Self = false
+
+	dir := t.TempDir()
+	files := []struct {
+		name    string
+		content string
+		mod     time.Time
+	}{
+		{name: "a.txt", content: strings.Repeat("a", 30), mod: time.Unix(100, 900_000_000)},
+		{name: "b.txt", content: "bb", mod: time.Unix(100, 100_000_000)},
+		{name: "c.txt", content: strings.Repeat("c", 10), mod: time.Unix(200, 0)},
+	}
+	for _, f := range files {
+		path := filepath.Join(dir, f.name)
+		if err := os.WriteFile(path, []byte(f.content), 0o600); err != nil {
+			t.Fatal("write input", err)
+		}
+		if err := os.Chtimes(path, f.mod, f.mod); err != nil {
+			t.Fatal("chtimes", err)
+		}
+	}
+	const base = "https://example.com/"
+	tests := []struct {
+		name    string
+		sortBy  string
+		reverse bool
+	}{
+		{name: "name", sortBy: "name"},
+		{name: "time", sortBy: "time"},
+		{name: "usize", sortBy: "usize"},
+		{name: "csize", sortBy: "csize"},
+		{name: "csize reverse", sortBy: "csize", reverse: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "output.zip")
+			globalOption.Archive = flags.Filename(output)
+			cmd := ZipCmd{StripRoot: true, Method: "store", Level: -1, Parallel: 1, InMemory: true, SortBy: tc.sortBy, Reverse: tc.reverse, SiteMap: base}
+			if err := cmd.Execute([]string{dir}); err != nil {
+				t.Fatal("execute", err)
+			}
+			zr, err := zip.OpenReader(output)
+			if err != nil {
+				t.Fatal("open output", err)
+			}
+			defer zr.Close()
+			archiveURLs := make([]string, 0, len(zr.File))
+			var sitemapURLs []string
+			for _, zf := range zr.File {
+				if zf.Name == "sitemap.xml" {
+					rc, err := zf.Open()
+					if err != nil {
+						t.Fatal("open sitemap.xml", err)
+					}
+					var sm SiteMapRoot
+					err = xml.NewDecoder(rc).Decode(&sm)
+					rc.Close()
+					if err != nil {
+						t.Fatal("decode sitemap.xml", err)
+					}
+					for _, u := range sm.SiteList {
+						sitemapURLs = append(sitemapURLs, u.URL)
+					}
+					continue
+				}
+				archiveURLs = append(archiveURLs, base+zf.Name)
+			}
+			if len(sitemapURLs) == 0 {
+				t.Fatal("no sitemap URLs")
+			}
+			if strings.Join(sitemapURLs, ",") != strings.Join(archiveURLs, ",") {
+				t.Fatalf("sitemap URLs = %v, archive order = %v", sitemapURLs, archiveURLs)
+			}
+		})
+	}
+}
+
 func TestZipCmdSortFiles(t *testing.T) {
 	t.Parallel()
 	makeInput := func() []*zip.File {
@@ -1396,9 +1478,11 @@ func TestZipCmdSitemapFailure(t *testing.T) {
 		if err := sm.initialize(); err != nil {
 			t.Fatal("initialize", err)
 		}
+		if err := sm.AddFile("https://example.com", "index.html", "a.txt", time.Unix(1, 0)); err != nil {
+			t.Fatal("add", err)
+		}
 		zw := zip.NewWriter(&failWriter{failAfter: 0})
-		jobs := make(chan CompressWork, 1)
-		if err := cmd.compress_process(&sm, zw, jobs); err == nil {
+		if err := cmd.generate_sitemap(&sm, zw); err == nil {
 			t.Fatal("expected an error when the sitemap cannot be written")
 		}
 	})

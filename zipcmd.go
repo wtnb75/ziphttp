@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -492,7 +493,8 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 		}
 		entries = append(entries, processEntry{name: k, target: target})
 	}
-	// Sort before processing so the order of sitemap.xml is stable as well.
+	// Sort before processing so the processing order is stable. The sitemap
+	// order is fixed after compression, where the final entry keys are known.
 	sortEntries(entries, cmd.SortBy, cmd.Reverse, func(e processEntry) entrySortKey {
 		return entrySortKey{name: e.name, modified: e.target.ModTime, usize: e.target.UncompressedSize, csize: e.target.CompressedSize}
 	})
@@ -533,11 +535,37 @@ func (cmd *ZipCmd) compress_process(sitemap *SiteMapRoot, misc_writer *zip.Write
 		}
 	}
 	slog.Info("selected", "result", selected)
-	if err = cmd.generate_sitemap(sitemap, misc_writer); err != nil {
-		slog.Error("sitemap generate", "error", err)
-		return err
-	}
 	return nil
+}
+
+// sitemapFile builds sitemap.xml in a temporary zip with the command's
+// compression settings and returns its entry, or nil when no sitemap is made.
+func (cmd *ZipCmd) sitemapFile(root *SiteMapRoot) (*zip.File, error) {
+	if cmd.SiteMap == "" {
+		return nil, nil
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	cmd.makewriter(zw)
+	if err := cmd.generate_sitemap(root, zw); err != nil {
+		slog.Error("sitemap generate", "error", err)
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		slog.Error("sitemap zip close", "error", err)
+		return nil, err
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		slog.Error("sitemap zip open", "error", err)
+		return nil, err
+	}
+	for _, f := range zr.File {
+		if f.Name == "sitemap.xml" {
+			return f, nil
+		}
+	}
+	return nil, fmt.Errorf("sitemap.xml missing")
 }
 
 func (cmd *ZipCmd) Execute(args []string) (err error) {
@@ -656,6 +684,24 @@ func (cmd *ZipCmd) Execute(args []string) (err error) {
 	sortEntries(fileinzips, cmd.SortBy, cmd.Reverse, func(f *zip.File) entrySortKey {
 		return entrySortKey{name: f.Name, modified: f.Modified, usize: f.UncompressedSize64, csize: f.CompressedSize64}
 	})
+	// Order the sitemap URLs by the final archive order, then add the sitemap
+	// entry itself to that order with its real size and timestamp.
+	names := make([]string, 0, len(fileinzips))
+	for _, f := range fileinzips {
+		names = append(names, f.Name)
+	}
+	sitemap.reorder(names)
+	smFile, err := cmd.sitemapFile(&sitemap)
+	if err != nil {
+		slog.Error("sitemap file", "error", err)
+		return err
+	}
+	if smFile != nil {
+		fileinzips = append(fileinzips, smFile)
+		sortEntries(fileinzips, cmd.SortBy, cmd.Reverse, func(f *zip.File) entrySortKey {
+			return entrySortKey{name: f.Name, modified: f.Modified, usize: f.UncompressedSize64, csize: f.CompressedSize64}
+		})
+	}
 	slog.Info("all files", "num", len(fileinzips))
 	target := string(globalOption.Archive)
 	out, err := newOutputFile(target, outputMode(target, globalOption.Self))
