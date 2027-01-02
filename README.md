@@ -58,8 +58,11 @@ write access and the permissions are not enough, pass `--user` with the owner
 of the mount:
 
 ```sh
-# docker run --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/wtnb75/ziphttp:main zip -f /data/site.zip /data/public
+# docker run --user "$(id -u):$(id -g)" -v "$PWD:/data" ghcr.io/wtnb75/ziphttp:main zip --in-memory -f /data/site.zip /data/public
 ```
+
+The image has no `/tmp` directory, so the `zip` command needs `--in-memory`
+when it runs in the container.
 
 ## Quick start
 
