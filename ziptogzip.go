@@ -154,6 +154,7 @@ func (cmd *ZiptoGzip) Execute(args []string) (err error) {
 	case "USTAR":
 		tarformat = tar.FormatUSTAR
 	}
+	skipped := 0
 	for _, i := range zipfile.File {
 		if len(args) != 0 && !ismatch(i.Name, args) {
 			slog.Debug("skip", "name", i.Name, "method", i.Method)
@@ -169,6 +170,7 @@ func (cmd *ZiptoGzip) Execute(args []string) (err error) {
 		}
 		fname, size := cmd.namesize(i)
 		if fname == i.Name && !cmd.All {
+			skipped++
 			continue
 		}
 		if tarfile != nil {
@@ -217,6 +219,9 @@ func (cmd *ZiptoGzip) Execute(args []string) (err error) {
 				return err
 			}
 		}
+	}
+	if skipped > 0 {
+		slog.Info("skipped entries", "count", skipped)
 	}
 	return nil
 }

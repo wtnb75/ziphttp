@@ -21,6 +21,8 @@ type ChooseFile struct {
 	ModTime          time.Time
 	UncompressedSize uint64
 	CompressedSize   uint64
+	// ArgIndex is the index in ZipCmd.args of the input this file came from.
+	ArgIndex int
 }
 
 type SameCRC []*ChooseFile

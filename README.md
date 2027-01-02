@@ -65,6 +65,18 @@ ziphttp webserver -f your-zip.zip --autoreload
 kill -HUP <pid>
 ```
 
+## Excluding and removing entries
+
+`--exclude` applies to every input, including single-file arguments.
+
+`--delete` uses the first input as the base and skips entries that come only
+from the first input, so files removed from the later inputs are left out:
+
+```sh
+# old/ is the base; entries only in old/ are skipped
+ziphttp zip -f site.zip --delete old/ new/
+```
+
 ## OpenTelemetry
 
 `--opentelemetry` adds OpenTelemetry tracing to the web server. The option only

@@ -1704,6 +1704,75 @@ func TestZipCmdInvalidInputFailsWithPath(t *testing.T) {
 	}
 }
 
+func TestZipCmdExcludeSingleFile(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	dir := t.TempDir()
+	keep := filepath.Join(dir, "keep.txt")
+	skip := filepath.Join(dir, "skip.txt")
+	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+		t.Fatal("write keep", err)
+	}
+	if err := os.WriteFile(skip, []byte("skip"), 0o600); err != nil {
+		t.Fatal("write skip", err)
+	}
+	output := filepath.Join(t.TempDir(), "output.zip")
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Exclude: []string{"skip.txt"}, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{keep, skip}); err != nil {
+		t.Fatal("execute", err)
+	}
+	zipcmd_helper_check(t, output, []string{"keep.txt"})
+}
+
+func TestZipCmdDeleteFirstInputSingleFile(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	first := filepath.Join(dirA, "removed.txt")
+	if err := os.WriteFile(first, []byte("removed"), 0o600); err != nil {
+		t.Fatal("write first", err)
+	}
+	if err := os.WriteFile(filepath.Join(dirB, "kept.txt"), []byte("kept"), 0o600); err != nil {
+		t.Fatal("write kept", err)
+	}
+	output := filepath.Join(t.TempDir(), "output.zip")
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Delete: true, StripRoot: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{first, dirB}); err != nil {
+		t.Fatal("execute", err)
+	}
+	zipcmd_helper_check(t, output, []string{"kept.txt"})
+}
+
+func TestZipCmdDeleteSingleFileKeepsDirEntry(t *testing.T) {
+	orig_global := globalOption
+	defer func() {
+		globalOption = orig_global
+	}()
+	base := t.TempDir()
+	site := filepath.Join(base, "site")
+	if err := os.Mkdir(site, 0o755); err != nil {
+		t.Fatal("mkdir site", err)
+	}
+	if err := os.WriteFile(filepath.Join(site, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal("write site/a.txt", err)
+	}
+	t.Chdir(base)
+	output := filepath.Join(t.TempDir(), "output.zip")
+	globalOption.Archive = flags.Filename(output)
+	cmd := ZipCmd{Delete: true, Method: "deflate", Level: -1, Parallel: 1, InMemory: true, SortBy: "none"}
+	if err := cmd.Execute([]string{"site/a.txt", "site"}); err != nil {
+		t.Fatal("execute", err)
+	}
+	zipcmd_helper_check(t, output, []string{"site/a.txt"})
+}
+
 func TestZipCmdExcludeBrokenSymlink(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks are not always available on windows")

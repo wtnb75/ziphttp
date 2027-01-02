@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"hash/crc32"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -281,6 +282,54 @@ func TestZiptoGzipExecuteSkipSuspiciousAndStore(t *testing.T) {
 	}
 	if entries[0].Name() != "input.zip" {
 		t.Error("unexpected output file", entries[0].Name())
+	}
+}
+
+func TestZiptoGzipExecuteLogsSkippedCount(t *testing.T) {
+	td := t.TempDir()
+	zipname := filepath.Join(td, "input.zip")
+	createDirEntryZip(t, zipname)
+
+	tests := []struct {
+		name string
+		all  bool
+		want string
+	}{
+		{name: "without all", all: false, want: "count=1"},
+		{name: "with all", all: true, want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			oldArchive := globalOption.Archive
+			oldSelf := globalOption.Self
+			defer func() {
+				globalOption.Archive = oldArchive
+				globalOption.Self = oldSelf
+			}()
+			globalOption.Self = false
+			globalOption.Archive = flags.Filename(zipname)
+
+			var buf bytes.Buffer
+			old := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+			defer slog.SetDefault(old)
+
+			out := filepath.Join(t.TempDir(), "out.tar")
+			cmd := ZiptoGzip{All: tc.all, Tar: out, TarFormat: "GNU"}
+			if err := cmd.Execute(nil); err != nil {
+				t.Fatal("execute", err)
+			}
+			logs := buf.String()
+			if tc.want == "" {
+				if strings.Contains(logs, "skipped entries") {
+					t.Errorf("unexpected skipped log: %s", logs)
+				}
+				return
+			}
+			if !strings.Contains(logs, "skipped entries") || !strings.Contains(logs, tc.want) {
+				t.Errorf("log %q does not contain skipped entries and %q", logs, tc.want)
+			}
+		})
 	}
 }
 

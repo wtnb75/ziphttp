@@ -27,7 +27,7 @@ type ZipCmd struct {
 	BaseURL   string   `long:"baseurl" description:"rewrite html link to relative"`
 	SiteMap   string   `long:"sitemap" description:"generate sitemap.xml"`
 	Parallel  uint     `short:"p" long:"parallel" description:"parallel compression"`
-	Delete    bool     `long:"delete" description:"skip removed files"`
+	Delete    bool     `long:"delete" description:"skip entries only in the first input (the first input is the base)"`
 	NoCRC     bool     `long:"no-crc" description:"do not use CRC32 to detect change"`
 	Last      bool     `long:"choose-last" description:"choose first of same as last"`
 	SortBy    string   `long:"sort-by" choice:"none" choice:"name" choice:"time" choice:"usize" choice:"csize"`
@@ -183,7 +183,7 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 	}
 	cmd.nametable = make(map[string][]*ChooseFile, 0)
 	cmd.zip_to_read = make([]*zip.ReadCloser, 0)
-	for _, dirname := range args {
+	for argi, dirname := range args {
 		st, err := os.Stat(dirname)
 		if err != nil {
 			slog.Error("stat", "path", dirname, "error", err)
@@ -228,6 +228,7 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 						slog.Error("choose file", "root", dirname, "path", path, "error", err)
 						return err
 					}
+					cf.ArgIndex = argi
 					lock.Lock()
 					nameadd(cmd.nametable, archivepath, cf)
 					file_num++
@@ -263,14 +264,20 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 						slog.Warn("skip entry with empty name", "zip", dirname, "name", fi.Name)
 						continue
 					}
+					cf := NewChooseFileFromZip(dirname, zipfile, fi)
+					cf.ArgIndex = argi
 					lock.Lock()
-					nameadd(cmd.nametable, archivename, NewChooseFileFromZip(dirname, zipfile, fi))
+					nameadd(cmd.nametable, archivename, cf)
 					file_num++
 					lock.Unlock()
 				}
 			})
 		} else if st.Mode().IsRegular() {
 			// single file
+			if ismatch(dirname, cmd.Exclude) {
+				slog.Debug("exclude-match", "path", dirname, "exclude", cmd.Exclude)
+				continue
+			}
 			filename := filepath.Base(dirname)
 			root := filepath.Dir(dirname)
 			cf, err := NewChooseFileFromDir(root, filename)
@@ -279,6 +286,7 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 				setErr(err)
 				continue
 			}
+			cf.ArgIndex = argi
 			archivename := archiveName(filename)
 			if archivename == "" {
 				slog.Warn("skip entry with empty name", "path", dirname)
@@ -306,8 +314,8 @@ func (cmd *ZipCmd) create_nametable(args []string) (err error) {
 		to_del := make([]string, 0)
 		for k, v := range cmd.nametable {
 			if len(v) == 1 {
-				// is first?
-				if v[0].Root == args[0] {
+				// came only from the first input?
+				if v[0].ArgIndex == 0 {
 					to_del = append(to_del, k)
 				}
 			}

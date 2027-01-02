@@ -126,6 +126,7 @@ func TestHelpOptionMeanings(t *testing.T) {
 			wants: []string{
 				"archive file (input: webserver, ziplist, zip2gzip; output: zip, zipsort)",
 				"build output in memory instead of temp files",
+				"skip entries only in the first input (the first input is the base)",
 			},
 		},
 		{
